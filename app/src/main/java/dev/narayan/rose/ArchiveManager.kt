@@ -131,6 +131,18 @@ object ArchiveManager {
     }
 
     fun readEntries(file: File): List<RoseArchiveEntry> {
+        val ext = file.extension.lowercase()
+        // For APK and ZIP-based packages, prioritize ZipFile: it reads the central directory directly,
+        // which is instant and never fails on APK v2/v3 signing blocks located before the central directory.
+        if (ext == "apk" || ext == "xapk" || ext == "apks") {
+            try {
+                val zipEntries = readEntriesZipFallback(file)
+                if (zipEntries.isNotEmpty()) return zipEntries
+            } catch (e: Exception) {
+                // fallback to libarchive below
+            }
+        }
+
         val entries = try {
             RandomAccessFile(file, "r").use { raf ->
                 readEntries(raf.channel)
@@ -435,6 +447,16 @@ object ArchiveManager {
     }
 
     fun extractEntry(file: File, entryPath: String, outputStream: OutputStream, passphrase: String? = null) {
+        val ext = file.extension.lowercase()
+        if ((ext == "apk" || ext == "xapk" || ext == "apks") && passphrase == null) {
+            try {
+                extractEntryZipFallback(file, entryPath, outputStream)
+                return
+            } catch (e: Exception) {
+                // fallback to libarchive
+            }
+        }
+
         var success = false
         var lastError: Exception? = null
         try {

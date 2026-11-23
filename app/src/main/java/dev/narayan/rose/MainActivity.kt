@@ -157,7 +157,12 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         }
     }
 
-    private var pendingArchiveUri by mutableStateOf<Uri?>(null)
+    private data class ArchiveOpenRequest(
+        val uri: Uri,
+        val mimeType: String? = null
+    )
+    private var pendingArchiveRequest by mutableStateOf<ArchiveOpenRequest?>(null)
+    private var isOpenedFromExternalIntent by mutableStateOf(false)
     private var pendingDocument by mutableStateOf<Pair<DocumentSource, Boolean>?>(null)
     private var pendingFtpNavigation by mutableStateOf(false)
 
@@ -439,46 +444,10 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                         }
 
                         // Handle viewed archive
-                        LaunchedEffect(pendingArchiveUri) {
-                            pendingArchiveUri?.let { uri ->
-                                val isArchive = isArchiveUri(uri)
-
-                                if (isArchive) {
-                                    viewModel.resetFiles()
-                                    try {
-                                        if (uri.scheme == "file" && uri.path != null && File(uri.path!!).exists()) {
-                                            screen = AppScreen.Files(startPath = File(uri.path!!).absolutePath, fromHome = true)
-                                        } else {
-                                            val displayName = getUriDisplayName(uri) ?: "archive"
-                                            val extFromName = displayName.substringAfterLast('.', "").lowercase()
-                                            val mime = try { contentResolver.getType(uri) } catch (e: Exception) { null }
-                                            val effectiveExt = when {
-                                                extFromName in archiveExtensions -> extFromName
-                                                mime == "application/vnd.android.package-archive" -> "apk"
-                                                mime in listOf("application/zip", "application/x-zip", "application/x-zip-compressed") -> "zip"
-                                                else -> "zip"
-                                            }
-
-                                            val baseName = if (displayName.contains(".")) displayName.substringBeforeLast('.') else displayName
-                                            val sanitizedBase = baseName.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(50)
-                                            val targetDir = File(cacheDir, "view_archives/${System.currentTimeMillis()}")
-                                            targetDir.mkdirs()
-
-                                            cleanupOldViewArchives()
-
-                                            val tempFile = File(targetDir, "$sanitizedBase.$effectiveExt")
-                                            contentResolver.openInputStream(uri)?.use { input ->
-                                                tempFile.outputStream().use { output -> input.copyTo(output) }
-                                            } ?: throw Exception("Could not read file data")
-
-                                            screen = AppScreen.Files(startPath = tempFile.absolutePath, fromHome = true)
-                                        }
-                                    } catch (e: Exception) {
-                                        Toast.makeText(this@MainActivity, getString(R.string.toast_failed_to_open_archive, e.message ?: ""), Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                                pendingArchiveUri = null
-                            }
+                        LaunchedEffect(pendingArchiveRequest) {
+                            val req = pendingArchiveRequest ?: return@LaunchedEffect
+                            pendingArchiveRequest = null
+                            openArchiveFromUri(req.uri, req.mimeType) { screen = it }
                         }
 
                         // Handle shared files
@@ -838,16 +807,20 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                                             sharedTransitionScope = this@SharedTransitionLayout,
                                             animatedVisibilityScope = this@AnimatedContent,
                                             onExitToHome = {
-                                                viewModel.lastNavigationTimestamp = System.currentTimeMillis()
-                                                viewModel.resetFiles()
-                                                viewModel.exitCategoryMode()
-                                                coroutineScope.launch {
-                                                    homePagerState.scrollToPage(1)
-                                                }
-                                                if (sharedUris != null) {
-                                                    screen = AppScreen.SaveAs(sharedUris!!, true)
+                                                if (isOpenedFromExternalIntent && (viewModel.currentZipFile != null || sharedUris == null)) {
+                                                    finish()
                                                 } else {
-                                                    screen = AppScreen.Home
+                                                    viewModel.lastNavigationTimestamp = System.currentTimeMillis()
+                                                    viewModel.resetFiles()
+                                                    viewModel.exitCategoryMode()
+                                                    coroutineScope.launch {
+                                                        homePagerState.scrollToPage(1)
+                                                    }
+                                                    if (sharedUris != null) {
+                                                        screen = AppScreen.SaveAs(sharedUris!!, true)
+                                                    } else {
+                                                        screen = AppScreen.Home
+                                                    }
                                                 }
                                             },
                                             onOpenPath = { path, fileToHighlight ->
@@ -889,8 +862,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                                             },
                                             onArchiveView = { uri ->
                                                 viewModel.resetFiles()
-                                                screen = AppScreen.Files(startPath = uri.toString(), fromHome = true)
-                                                // Keep sharedUris so we can come back
+                                                openArchiveFromUri(uri, null) { screen = it }
                                             }
                                         )
                                         AppScreen.Settings -> SettingsScreen(
@@ -1039,6 +1011,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleIntent(intent)
     }
 
@@ -1051,19 +1024,20 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
 
         when (intent.action) {
             Intent.ACTION_VIEW -> {
+                isOpenedFromExternalIntent = true
                 val uri = intent.data ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
-                uri?.let { pendingArchiveUri = it }
-                uri?.let {
-                    if (isMarkdownUri(it)) {
-                        val name = getUriDisplayName(it) ?: "document.md"
-                        val isWritable = it.scheme == "file" || (intent.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0)
-                        pendingDocument = DocumentSource.UriSource(it, name, isReadOnly = !isWritable) to true
-                    } else if (isTextUri(it)) {
-                        val name = getUriDisplayName(it) ?: "document.txt"
-                        val isWritable = it.scheme == "file" || (intent.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0)
-                        pendingDocument = DocumentSource.UriSource(it, name, isReadOnly = !isWritable) to false
+                val mimeType = intent.type ?: uri?.let { try { contentResolver.getType(it) } catch (e: Exception) { null } }
+                if (uri != null) {
+                    if (isMarkdownUri(uri, mimeType)) {
+                        val name = getUriDisplayName(uri) ?: "document.md"
+                        val isWritable = uri.scheme == "file" || (intent.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0)
+                        pendingDocument = DocumentSource.UriSource(uri, name, isReadOnly = !isWritable) to true
+                    } else if (isTextUri(uri, mimeType)) {
+                        val name = getUriDisplayName(uri) ?: "document.txt"
+                        val isWritable = uri.scheme == "file" || (intent.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0)
+                        pendingDocument = DocumentSource.UriSource(uri, name, isReadOnly = !isWritable) to false
                     } else {
-                        pendingArchiveUri = it
+                        pendingArchiveRequest = ArchiveOpenRequest(uri, mimeType)
                     }
                 }
             }
@@ -1076,7 +1050,8 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                 } ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
                 uri?.let { sharedUris = listOf(it) }
                 uri?.let {
-                    if (isMarkdownUri(it)) {
+                    val mimeType = intent.type ?: try { contentResolver.getType(it) } catch (e: Exception) { null }
+                    if (isMarkdownUri(it, mimeType)) {
                         val name = getUriDisplayName(it) ?: "document.md"
                         pendingDocument = DocumentSource.UriSource(it, name, isReadOnly = true) to true
                     } else {
@@ -1102,12 +1077,16 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         }
     }
 
-    private val archiveExtensions = listOf("zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "apk", "xapk", "apks")
+    private val archiveExtensions = listOf("zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "apk", "xapk", "apks", "iso", "jar")
     private val archiveMimeTypes = listOf(
         "application/zip", "application/x-zip", "application/x-zip-compressed",
-        "application/x-7z-compressed", "application/x-rar-compressed", "application/rar", "application/vnd.rar",
-        "application/x-tar", "application/gzip", "application/x-bzip2", "application/x-xz",
-        "application/vnd.android.package-archive"
+        "application/x-7z-compressed", "application/7z",
+        "application/x-rar-compressed", "application/rar", "application/vnd.rar",
+        "application/x-tar", "application/tar", "application/x-gtar",
+        "application/gzip", "application/x-gzip",
+        "application/x-bzip2", "application/x-bzip", "application/x-xz",
+        "application/vnd.android.package-archive", "application/x-apk",
+        "application/java-archive", "application/x-iso9660-image"
     )
 
     private fun getUriDisplayName(uri: Uri): String? {
@@ -1131,14 +1110,168 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         }
     }
 
-    // Content Uris shared from other apps (WhatsApp, Gmail, etc.) almost never have a
-    // real file extension in their path, so MimeTypeMap.getFileExtensionFromUrl(uri)
-    // alone silently returns "" for them - this was why sharing a .rar/.7z (and often
-    // even a .zip or .apk) here used to skip straight to "Save to..." instead of offering
-    // Archive viewer/Save as. Cross-check the resolver's reported MIME type and the
-    // provider's DISPLAY_NAME column, which reflect the real file name/type.
-    private fun isArchiveUri(uri: Uri): Boolean {
-        val mimeType = try { contentResolver.getType(uri) } catch (e: Exception) { null }
+    private fun resolveUriToFile(uri: Uri): File? {
+        return try {
+            if (uri.scheme == "file") {
+                val path = uri.path?.let { Uri.decode(it) } ?: return null
+                val file = File(path)
+                if (file.exists() && file.canRead()) file else null
+            } else if (uri.scheme == "content") {
+                // 1. Try DocumentsContract if it's a document uri
+                if (android.provider.DocumentsContract.isDocumentUri(this, uri)) {
+                    val docId = try { android.provider.DocumentsContract.getDocumentId(uri) } catch (e: Exception) { null }
+                    if (docId != null) {
+                        if (docId.startsWith("raw:")) {
+                            val f = File(docId.substringAfter("raw:"))
+                            if (f.exists() && f.canRead()) return f
+                        } else if (docId.startsWith("primary:")) {
+                            val relPath = docId.substringAfter("primary:")
+                            val f = File(Environment.getExternalStorageDirectory(), relPath)
+                            if (f.exists() && f.canRead()) return f
+                        }
+                    }
+                }
+
+                // 2. Query MediaStore DATA column
+                try {
+                    contentResolver.query(uri, arrayOf(android.provider.MediaStore.MediaColumns.DATA), null, null, null)?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val idx = cursor.getColumnIndex(android.provider.MediaStore.MediaColumns.DATA)
+                            if (idx >= 0) {
+                                val dataPath = cursor.getString(idx)
+                                if (!dataPath.isNullOrEmpty()) {
+                                    val f = File(dataPath)
+                                    if (f.exists() && f.canRead()) return f
+                                }
+                            }
+                        }
+                    }
+                } catch (e: Exception) {}
+
+                // 3. Parse decoded uri path for direct storage path or raw:
+                val rawPath = uri.path
+                if (rawPath != null) {
+                    val decoded = Uri.decode(rawPath)
+                    val storageIdx = decoded.indexOf("/storage/")
+                    if (storageIdx >= 0) {
+                        val f = File(decoded.substring(storageIdx))
+                        if (f.exists() && f.canRead()) return f
+                    }
+                    val rawIdx = decoded.indexOf("raw:")
+                    if (rawIdx >= 0) {
+                        val f = File(decoded.substring(rawIdx + 4))
+                        if (f.exists() && f.canRead()) return f
+                    }
+                }
+                null
+            } else null
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun detectArchiveExtensionFromStream(uri: Uri): String? {
+        return try {
+            contentResolver.openInputStream(uri)?.use { stream ->
+                val header = ByteArray(8)
+                val count = stream.read(header)
+                if (count >= 4) {
+                    when {
+                        header[0] == 0x50.toByte() && header[1] == 0x4B.toByte() &&
+                                ((header[2] == 0x03.toByte() && header[3] == 0x04.toByte()) ||
+                                 (header[2] == 0x05.toByte() && header[3] == 0x06.toByte()) ||
+                                 (header[2] == 0x07.toByte() && header[3] == 0x08.toByte())) -> "zip"
+                        header[0] == 0x37.toByte() && header[1] == 0x7A.toByte() && header[2] == 0xBC.toByte() && header[3] == 0xAF.toByte() -> "7z"
+                        header[0] == 0x52.toByte() && header[1] == 0x61.toByte() && header[2] == 0x72.toByte() && header[3] == 0x21.toByte() -> "rar"
+                        header[0] == 0x1F.toByte() && header[1] == 0x8B.toByte() -> "gz"
+                        header[0] == 0x42.toByte() && header[1] == 0x5A.toByte() && header[2] == 0x68.toByte() -> "bz2"
+                        header[0] == 0xFD.toByte() && header[1] == 0x37.toByte() && header[2] == 0x7A.toByte() && header[3] == 0x58.toByte() -> "xz"
+                        else -> null
+                    }
+                } else null
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun openArchiveFromUri(uri: Uri, mimeType: String?, onNavigate: (AppScreen) -> Unit) {
+        lifecycleScope.launch {
+            viewModel.resetFiles()
+            viewModel.isLoading = true
+            onNavigate(AppScreen.Files(startPath = uri.toString(), fromHome = true))
+
+            val archiveFile: File? = withContext(Dispatchers.IO) {
+                // Try resolving to local file first (zero latency & no cache copy needed)
+                val local = resolveUriToFile(uri)
+                if (local != null && local.exists() && local.isFile) {
+                    return@withContext local
+                }
+
+                // If not local, copy stream to cache safely
+                try {
+                    val displayName = getUriDisplayName(uri) ?: "archive"
+                    val extFromName = displayName.substringAfterLast('.', "").lowercase()
+                    val effectiveExt = when {
+                        extFromName in archiveExtensions -> extFromName
+                        mimeType == "application/vnd.android.package-archive" || mimeType == "application/x-apk" -> "apk"
+                        mimeType in listOf("application/zip", "application/x-zip", "application/x-zip-compressed") -> "zip"
+                        mimeType in listOf("application/x-7z-compressed", "application/7z") -> "7z"
+                        mimeType in listOf("application/x-rar-compressed", "application/rar", "application/vnd.rar") -> "rar"
+                        mimeType in listOf("application/x-tar", "application/tar", "application/x-gtar") -> "tar"
+                        mimeType in listOf("application/gzip", "application/x-gzip") -> "gz"
+                        mimeType in listOf("application/x-bzip2", "application/x-bzip") -> "bz2"
+                        mimeType in listOf("application/x-xz") -> "xz"
+                        else -> detectArchiveExtensionFromStream(uri) ?: "zip"
+                    }
+
+                    val baseName = if (displayName.contains(".")) displayName.substringBeforeLast('.') else displayName
+                    val sanitizedBase = baseName.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(50).ifEmpty { "archive" }
+
+                    val viewArchivesRoot = File(cacheDir, "view_archives")
+                    viewArchivesRoot.mkdirs()
+
+                    val sessionDir = File(viewArchivesRoot, "${System.currentTimeMillis()}")
+                    sessionDir.mkdirs()
+
+                    // Exclude current sessionDir and active zip parent from cleanup
+                    val currentZipParent = viewModel.currentZipFile?.parent
+                    viewArchivesRoot.listFiles()?.forEach { dir ->
+                        if (dir.isDirectory && dir != sessionDir && dir.absolutePath != currentZipParent) {
+                            runCatching { dir.deleteRecursively() }
+                        }
+                    }
+
+                    val tempFile = File(sessionDir, "$sanitizedBase.$effectiveExt")
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        tempFile.outputStream().use { output -> input.copyTo(output) }
+                    } ?: return@withContext null
+
+                    tempFile
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                    null
+                }
+            }
+
+            if (archiveFile != null && archiveFile.exists()) {
+                viewModel.currentZipSourcePath = uri.toString()
+                onNavigate(AppScreen.Files(startPath = archiveFile.absolutePath, fromHome = true))
+                viewModel.openArchive(archiveFile)
+            } else {
+                viewModel.isLoading = false
+                Toast.makeText(
+                    this@MainActivity,
+                    getString(R.string.toast_failed_to_open_archive, "Unable to read archive file"),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    private fun isArchiveUri(uri: Uri, explicitMimeType: String? = null): Boolean {
+        if (explicitMimeType != null && explicitMimeType in archiveMimeTypes) return true
+        val mimeType = explicitMimeType ?: try { contentResolver.getType(uri) } catch (e: Exception) { null }
         if (mimeType != null && mimeType in archiveMimeTypes) return true
 
         val urlExtension = MimeTypeMap.getFileExtensionFromUrl(uri.toString()).lowercase()
@@ -1152,9 +1285,12 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         if (nameExtension != null && nameExtension.isNotEmpty() && nameExtension in archiveExtensions) return true
 
         if (uri.scheme == "file") {
-            val file = File(uri.path ?: "")
+            val file = File(Uri.decode(uri.path ?: ""))
             if (file.extension.lowercase() in archiveExtensions) return true
         }
+
+        // Sniff header magic bytes
+        if (detectArchiveExtensionFromStream(uri) != null) return true
 
         return false
     }
@@ -1166,8 +1302,8 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         "cpp", "c", "h", "hpp", "cc", "cxx", "java", "kt", "kts", "rs", "go", "rb", "php", "swift", "lua", "sql"
     )
 
-    private fun isMarkdownUri(uri: Uri): Boolean {
-        val mimeType = try { contentResolver.getType(uri) } catch (e: Exception) { null }
+    private fun isMarkdownUri(uri: Uri, explicitMimeType: String? = null): Boolean {
+        val mimeType = explicitMimeType ?: try { contentResolver.getType(uri) } catch (e: Exception) { null }
         if (mimeType == "text/markdown" || mimeType == "text/x-markdown") return true
 
         val urlExtension = MimeTypeMap.getFileExtensionFromUrl(uri.toString()).lowercase()
@@ -1181,15 +1317,15 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         if (nameExtension != null && nameExtension.isNotEmpty() && nameExtension in markdownExtensions) return true
 
         if (uri.scheme == "file") {
-            val file = File(uri.path ?: "")
+            val file = File(Uri.decode(uri.path ?: ""))
             if (file.extension.lowercase() in markdownExtensions) return true
         }
 
         return false
     }
 
-    private fun isTextUri(uri: Uri): Boolean {
-        val mimeType = try { contentResolver.getType(uri) } catch (e: Exception) { null }
+    private fun isTextUri(uri: Uri, explicitMimeType: String? = null): Boolean {
+        val mimeType = explicitMimeType ?: try { contentResolver.getType(uri) } catch (e: Exception) { null }
         if (mimeType == "text/plain") return true
 
         val urlExtension = MimeTypeMap.getFileExtensionFromUrl(uri.toString()).lowercase()
@@ -1203,7 +1339,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         if (nameExtension != null && nameExtension.isNotEmpty() && nameExtension in textExtensions) return true
 
         if (uri.scheme == "file") {
-            val file = File(uri.path ?: "")
+            val file = File(Uri.decode(uri.path ?: ""))
             if (file.extension.lowercase() in textExtensions) return true
         }
 

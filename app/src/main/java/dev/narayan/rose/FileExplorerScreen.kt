@@ -433,16 +433,18 @@ fun FileExplorerScreen(
             startPath != null -> {
                 if (SafManager.isSafUri(startPath)) {
                     viewModel.loadFiles(startPath)
-                } else {
+                } else if (!startPath.startsWith("content://")) {
                     val file = File(startPath)
-                    val archiveExtensions = listOf("zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "apk", "xapk", "apks")
+                    val archiveExtensions = listOf("zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "apk", "xapk", "apks", "iso", "jar")
                     val isArchive = file.extension.lowercase() in archiveExtensions ||
                             file.name.lowercase().let { name -> archiveExtensions.any { name.endsWith(".$it") } }
 
                     val isDirectory = file.isDirectory || SafManager.isRestrictedPath(startPath) || (viewModel.useRoot && RootManager.isRootPath(startPath))
 
                     if (file.isFile && isArchive) {
-                        viewModel.openArchive(file)
+                        if (viewModel.currentZipFile?.absolutePath != file.absolutePath || (viewModel.files.isEmpty() && !viewModel.isLoading)) {
+                            viewModel.openArchive(file)
+                        }
                     } else if (isDirectory || startPath != viewModel.currentPath || viewModel.files.isEmpty()) {
                         viewModel.loadFiles(startPath)
                     }

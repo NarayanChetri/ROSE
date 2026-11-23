@@ -98,11 +98,19 @@
                 <data android:mimeType="application/rar" />
                 <data android:mimeType="application/vnd.rar" />
                 <data android:mimeType="application/x-7z-compressed" />
+                <data android:mimeType="application/7z" />
                 <data android:mimeType="application/x-tar" />
+                <data android:mimeType="application/tar" />
+                <data android:mimeType="application/x-gtar" />
                 <data android:mimeType="application/gzip" />
+                <data android:mimeType="application/x-gzip" />
                 <data android:mimeType="application/x-bzip2" />
+                <data android:mimeType="application/x-bzip" />
                 <data android:mimeType="application/x-xz" />
                 <data android:mimeType="application/vnd.android.package-archive" />
+                <data android:mimeType="application/x-apk" />
+                <data android:mimeType="application/java-archive" />
+                <data android:mimeType="application/x-iso9660-image" />
                 <data android:mimeType="application/octet-stream" />
             </intent-filter>
 
@@ -112,6 +120,7 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="file" />
                 <data android:scheme="content" />
+                <data android:host="*" />
                 <data android:pathPattern=".*\\.apk" />
                 <data android:pathPattern=".*\\.APK" />
                 <data android:pathPattern=".*\\.xapk" />
@@ -126,6 +135,16 @@
                 <data android:pathPattern=".*\\.7Z" />
                 <data android:pathPattern=".*\\.tar" />
                 <data android:pathPattern=".*\\.TAR" />
+                <data android:pathPattern=".*\\.gz" />
+                <data android:pathPattern=".*\\.GZ" />
+                <data android:pathPattern=".*\\.tgz" />
+                <data android:pathPattern=".*\\.TGZ" />
+                <data android:pathPattern=".*\\.bz2" />
+                <data android:pathPattern=".*\\.BZ2" />
+                <data android:pathPattern=".*\\.xz" />
+                <data android:pathPattern=".*\\.XZ" />
+                <data android:pathPattern=".*\\.iso" />
+                <data android:pathPattern=".*\\.ISO" />
             </intent-filter>
 
             <!-- Markdown Viewer -->

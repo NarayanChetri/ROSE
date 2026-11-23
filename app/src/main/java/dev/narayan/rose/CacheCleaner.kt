@@ -129,8 +129,16 @@ object CacheCleaner {
             val root = File(context.cacheDir, "view_archives")
             if (root.exists() && root.isDirectory) {
                 root.listFiles()?.forEach { sessionDir ->
-                    if (excludePath == null || !excludePath.startsWith(sessionDir.absolutePath)) {
-                        runCatching { sessionDir.deleteRecursively() }
+                    if (sessionDir.isDirectory) {
+                        if (excludePath == null) {
+                            // If excludePath is null, do NOT delete sessions created in the last 15 minutes
+                            val age = System.currentTimeMillis() - sessionDir.lastModified()
+                            if (age > 15 * 60 * 1000L) {
+                                runCatching { sessionDir.deleteRecursively() }
+                            }
+                        } else if (!excludePath.startsWith(sessionDir.absolutePath)) {
+                            runCatching { sessionDir.deleteRecursively() }
+                        }
                     }
                 }
             }
