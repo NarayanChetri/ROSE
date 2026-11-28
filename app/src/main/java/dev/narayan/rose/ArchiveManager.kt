@@ -80,12 +80,14 @@ object ArchiveManager {
                     try {
                         setupReadArchive(archive, channel)
                         Archive.readOpen1(archive)
+                        var entryCount = 0
                         while (true) {
                             val entry = Archive.readNextHeader(archive)
                             if (entry == 0L) break
                             if (ArchiveEntry.isEncrypted(entry)) {
                                 return true
                             }
+                            if (++entryCount > 2000) break
                         }
                     } catch (e: Exception) {
                         if (isEncryptionError(e)) return true
@@ -592,6 +594,10 @@ object ArchiveManager {
                         
                         if (name == cleanEntryName || name == "$cleanEntryName/") {
                             if (!isDir) {
+                                val parent = dest.parentFile?.canonicalFile
+                                if (parent != null && !destCanonicalPath.startsWith(parent.path + File.separator) && destCanonicalPath != parent.path) {
+                                    throw SecurityException("Zip Slip detected: target file escapes parent directory: $name")
+                                }
                                 dest.parentFile?.mkdirs()
                                 dest.outputStream().use { output -> copyData(archive, output, !passphrase.isNullOrEmpty()) }
                                 extractedAny = true
@@ -642,6 +648,10 @@ object ArchiveManager {
 
                 if (name == cleanEntryName || name == "$cleanEntryName/") {
                     if (!isDir) {
+                        val parent = dest.parentFile?.canonicalFile
+                        if (parent != null && !destCanonicalPath.startsWith(parent.path + File.separator) && destCanonicalPath != parent.path) {
+                            throw SecurityException("Zip Slip detected: target file escapes parent directory: $name")
+                        }
                         dest.parentFile?.mkdirs()
                         dest.outputStream().use { output ->
                             zip.getInputStream(entry).use { input -> input.copyTo(output, BUFFER_SIZE) }
@@ -744,6 +754,7 @@ object ArchiveManager {
 
     private fun copyData(archive: Long, output: OutputStream, hasPassphrase: Boolean = false) {
         val buffer = ByteBuffer.allocateDirect(BUFFER_SIZE)
+        val tempArray = ByteArray(BUFFER_SIZE)
         while (true) {
             buffer.clear()
             try {
@@ -759,10 +770,10 @@ object ArchiveManager {
                 throw e
             }
             buffer.flip()
-            if (buffer.remaining() == 0) break
-            val bytes = ByteArray(buffer.remaining())
-            buffer.get(bytes)
-            output.write(bytes)
+            val rem = buffer.remaining()
+            if (rem == 0) break
+            buffer.get(tempArray, 0, rem)
+            output.write(tempArray, 0, rem)
         }
     }
 

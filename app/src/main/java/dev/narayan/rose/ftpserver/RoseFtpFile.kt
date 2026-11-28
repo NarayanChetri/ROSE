@@ -96,11 +96,14 @@ class RoseFtpFile(
         if (!file.isDirectory) return null
         val children = file.listFiles() ?: return emptyList()
         val canonicalRoot = try { rootDirectory.canonicalPath } catch (e: Exception) { rootDirectory.absolutePath }
+        val rootPrefix = if (canonicalRoot.endsWith(File.separator)) canonicalRoot else canonicalRoot + File.separator
 
         return children.map { child ->
             val childCanonical = try { child.canonicalPath } catch (e: Exception) { child.absolutePath }
-            val childRel = if (childCanonical.startsWith(canonicalRoot)) {
-                childCanonical.removePrefix(canonicalRoot).replace(File.separatorChar, '/').trimStart('/')
+            val childRel = if (childCanonical == canonicalRoot) {
+                ""
+            } else if (childCanonical.startsWith(rootPrefix)) {
+                childCanonical.removePrefix(rootPrefix).replace(File.separatorChar, '/').trimStart('/')
             } else {
                 child.name
             }
@@ -117,11 +120,16 @@ class RoseFtpFile(
             FileOutputStream(file)
         } else {
             val raf = RandomAccessFile(file, "rw")
-            if (offset < raf.length()) {
-                raf.setLength(offset)
+            try {
+                if (offset < raf.length()) {
+                    raf.setLength(offset)
+                }
+                raf.seek(offset)
+                Channels.newOutputStream(raf.channel)
+            } catch (e: IOException) {
+                raf.close()
+                throw e
             }
-            raf.seek(offset)
-            Channels.newOutputStream(raf.channel)
         }
     }
 
@@ -131,8 +139,13 @@ class RoseFtpFile(
             FileInputStream(file)
         } else {
             val raf = RandomAccessFile(file, "r")
-            raf.seek(offset)
-            Channels.newInputStream(raf.channel)
+            try {
+                raf.seek(offset)
+                Channels.newInputStream(raf.channel)
+            } catch (e: IOException) {
+                raf.close()
+                throw e
+            }
         }
     }
 

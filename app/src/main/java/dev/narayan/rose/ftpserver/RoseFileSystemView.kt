@@ -37,8 +37,10 @@ class RoseFileSystemView(private val user: User) : FileSystemView {
         val canonicalTarget = try { target.canonicalFile } catch (e: Exception) { target.absoluteFile }
         val canonicalRoot = rootDirectory.canonicalFile
 
+        val rootPath = if (canonicalRoot.path.endsWith(File.separator)) canonicalRoot.path else "${canonicalRoot.path}${File.separator}"
+
         // Path traversal protection: ensure target file is within rootDirectory
-        if (!canonicalTarget.path.startsWith(canonicalRoot.path)) {
+        if (!canonicalTarget.path.startsWith(rootPath) && canonicalTarget.path != canonicalRoot.path) {
             return homeFtpFile
         }
 

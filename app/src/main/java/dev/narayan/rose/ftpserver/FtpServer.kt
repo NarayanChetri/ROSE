@@ -14,7 +14,8 @@ class FtpServer(
     private val password: String?,
     private val port: Int,
     private val homeDirectory: File,
-    private val writable: Boolean
+    private val writable: Boolean,
+    private val anonymousLogin: Boolean = (password == null || password.isBlank())
 ) {
     private var server: FtpServer? = null
 
@@ -36,7 +37,8 @@ class FtpServer(
 
             fileSystem = RoseFileSystemFactory()
             connectionConfig = ConnectionConfigFactory().apply {
-                isAnonymousLoginEnabled = true
+                // Only allow anonymous login when explicitly configured in settings.
+                isAnonymousLoginEnabled = this@FtpServer.anonymousLogin
             }.createConnectionConfig()
         }
         val created = serverFactory.createServer()

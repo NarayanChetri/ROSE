@@ -20,6 +20,8 @@
     public <init>(java.util.concurrent.Executor);
     public <init>();
 }
+-keep class org.apache.ftpserver.command.impl.** { *; }
+-keep class org.apache.ftpserver.command.CommandFactoryFactory** { *; }
 
 # Haze blur library for frosted glass navigation bar in release builds
 -keep class dev.chrisbanes.haze.** { *; }

@@ -172,9 +172,17 @@ object RecycleBinManager {
         val bins = getRecycleBinDirs(context)
 
         // Find the bin on the SAME volume as the file.
+        // Use canonical-path + trailing-slash comparison to avoid false prefix
+        // matches between volumes mounted at paths that share a string prefix
+        // (e.g. /storage/emulated/10 vs /storage/emulated/100).
         return bins.find { bin ->
-            val binRoot = bin.parentFile?.absolutePath ?: "???"
-            absolutePath.startsWith(binRoot)
+            val binRoot = try {
+                bin.parentFile?.canonicalPath ?: bin.parentFile?.absolutePath ?: "???"
+            } catch (_: Exception) {
+                bin.parentFile?.absolutePath ?: "???"
+            }
+            val canonical = try { File(absolutePath).canonicalPath } catch (_: Exception) { absolutePath }
+            canonical.startsWith(binRoot + "/") || canonical == binRoot
         } ?: bins.first()
     }
 
@@ -355,8 +363,14 @@ object RecycleBinManager {
         }
     }
 
+    private var lastCleanupTime = 0L
+
     fun listItems(context: Context): List<RecycledItem> {
-        cleanupExpired(context)
+        val now = System.currentTimeMillis()
+        if (now - lastCleanupTime > 10 * 60 * 1000L) {
+            lastCleanupTime = now
+            cleanupExpired(context)
+        }
         val allItems = mutableListOf<RecycledItem>()
         getRecycleBinDirs(context).forEach { binDir ->
             allItems.addAll(loadMetadata(context, binDir).values)

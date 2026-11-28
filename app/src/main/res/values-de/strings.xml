@@ -33,6 +33,7 @@
     <string name="action_settings">Einstellungen</string>
     <string name="action_open">Öffnen</string>
     <string name="action_open_with">Öffnen mit</string>
+    <string name="action_open_as_archive">Als Archiv öffnen</string>
     <string name="action_select_all">Alle auswählen</string>
     <string name="action_unselect_all">Auswahl aufheben</string>
     <string name="action_remove">Entfernen</string>

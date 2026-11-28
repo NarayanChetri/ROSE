@@ -31,19 +31,19 @@ data class SourcePath(
 data class FileJob(
     val id: String = UUID.randomUUID().toString(),
     val type: FileJobType,
-    var totalItems: Int,
-    var processedItems: Int = 0,
-    var currentFileName: String = "",
-    val completedPaths: MutableSet<String> = mutableSetOf(),
+    @Volatile var totalItems: Int,
+    @Volatile var processedItems: Int = 0,
+    @Volatile var currentFileName: String = "",
+    val completedPaths: MutableSet<String> = java.util.Collections.synchronizedSet(mutableSetOf()),
     val createdPaths: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf()),
     val failedItems: MutableList<FileOperationError> = java.util.Collections.synchronizedList(mutableListOf()),
-    var progress: Float = 0f, // 0.0 to 1.0
-    var totalBytes: Long = 0L,
-    var processedBytes: Long = 0L,
-    var isPaused: Boolean = false,
+    @Volatile var progress: Float = 0f, // 0.0 to 1.0
+    @Volatile var totalBytes: Long = 0L,
+    @Volatile var processedBytes: Long = 0L,
+    @Volatile var isPaused: Boolean = false,
     // True while we don't yet know totalBytes (e.g. a cloud provider that
     // hasn't reported a size) - UI should show a spinner, not a stuck 0%.
-    var isIndeterminate: Boolean = false,
+    @Volatile var isIndeterminate: Boolean = false,
     // Wall-clock time the job was created. Only ever set once, on the
     // original construction - job.copy() (used by JobManager on every
     // update) carries the existing value forward instead of re-stamping
@@ -276,15 +276,15 @@ object FileOperationRunner {
 
                         // Fast pre-calculation using java.io.File
                         var totalBytes = 0L
-                        var totalItems = 0
+                        var totalItems = type.targets.size
 
-                        // For very large deletions, skip the pre-scan to make it feel "instant" start
                         val firstTarget = type.targets.firstOrNull()?.toFile()
                         val shouldPreScan = type.targets.size < 5 && (firstTarget?.listFiles()?.size ?: 0) < 100
 
                         if (shouldPreScan) {
+                            var scannedItems = 0
                             fun fastScan(file: java.io.File) {
-                                totalItems++
+                                scannedItems++
                                 if (file.isFile) {
                                     totalBytes += file.length()
                                 } else {
@@ -295,13 +295,14 @@ object FileOperationRunner {
                             type.targets.forEach { target ->
                                 fastScan(target.toFile())
                             }
+                            if (scannedItems > 0) totalItems = scannedItems
                         }
 
                         job.totalItems = totalItems
                         job.totalBytes = totalBytes
                         job.processedItems = 0
                         job.processedBytes = 0L
-                        job.isIndeterminate = !shouldPreScan
+                        job.isIndeterminate = false
 
                         type.targets.forEach { target ->
                             if (JobManager.isCancelled(job.id)) throw java.io.InterruptedIOException("Cancelled")
@@ -1900,6 +1901,7 @@ object FileOperationRunner {
                 } else {
                     if (entryFile.parent != null) Files.createDirectories(entryFile.parent)
                     Files.newOutputStream(entryFile).use { output ->
+                        var lastProgressUpdate = 0L
                         val progressOutput = object : java.io.OutputStream() {
                             override fun write(b: Int) {
                                 output.write(b)
@@ -1908,7 +1910,9 @@ object FileOperationRunner {
                             override fun write(b: ByteArray, off: Int, len: Int) {
                                 output.write(b, off, len)
                                 job.processedBytes += len
-                                if (job.totalBytes > 0 && System.currentTimeMillis() % 100 == 0L) {
+                                val now = System.currentTimeMillis()
+                                if (job.totalBytes > 0 && (now - lastProgressUpdate >= 100L || job.processedBytes == job.totalBytes)) {
+                                    lastProgressUpdate = now
                                     job.progress = (job.processedBytes.toFloat() / job.totalBytes).coerceIn(0f, 1f)
                                     onProgress(job)
                                 }

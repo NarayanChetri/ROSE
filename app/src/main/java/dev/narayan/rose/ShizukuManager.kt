@@ -171,14 +171,19 @@ object ShizukuManager {
     }
 
     fun newProcess(cmd: Array<String>, env: Array<String>?, dir: String?): Process {
-        val method = Shizuku::class.java.getDeclaredMethod(
-            "newProcess",
-            Array<String>::class.java,
-            Array<String>::class.java,
-            String::class.java
-        )
-        method.isAccessible = true
-        return method.invoke(null, cmd, env, dir) as Process
+        return try {
+            val method = Shizuku::class.java.getDeclaredMethod(
+                "newProcess",
+                Array<String>::class.java,
+                Array<String>::class.java,
+                String::class.java
+            )
+            method.isAccessible = true
+            method.invoke(null, cmd, env, dir) as Process
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to invoke Shizuku.newProcess via reflection", e)
+            throw IllegalStateException("Shizuku newProcess is unavailable: ${e.message}", e)
+        }
     }
 
     private fun runShizukuCommand(command: String): Process {

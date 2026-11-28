@@ -36,6 +36,7 @@
     <string name="action_settings">सेटिंग्स</string>
     <string name="action_open">खोलें</string>
     <string name="action_open_with">इसमें खोलें</string>
+    <string name="action_open_as_archive">आर्काइव के रूप में खोलें</string>
     <string name="action_open_location">स्थान खोलें</string>
     <string name="action_select_all">सभी चुनें</string>
     <string name="action_unselect_all">सभी अचयनित करें</string>

@@ -207,25 +207,27 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveCachedRecentFiles(items: List<FileItem>) {
-        try {
-            val array = JSONArray()
-            for (item in items.take(20)) {
-                val obj = JSONObject().apply {
-                    put("path", item.file.absolutePath)
-                    put("name", item.name)
-                    put("size", item.size)
-                    put("lastModified", item.lastModified)
-                    if (item.mimeType != null) {
-                        put("mimeType", item.mimeType)
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val array = JSONArray()
+                for (item in items.take(20)) {
+                    val obj = JSONObject().apply {
+                        put("path", item.file.absolutePath)
+                        put("name", item.name)
+                        put("size", item.size)
+                        put("lastModified", item.lastModified)
+                        if (item.mimeType != null) {
+                            put("mimeType", item.mimeType)
+                        }
                     }
+                    array.put(obj)
                 }
-                array.put(obj)
+                val tempFile = File(getApplication<Application>().filesDir, "recent_files_cache.tmp")
+                tempFile.writeText(array.toString())
+                tempFile.renameTo(recentFilesCacheFile)
+            } catch (e: Exception) {
+                // Ignore cache write errors
             }
-            val tempFile = File(getApplication<Application>().filesDir, "recent_files_cache.tmp")
-            tempFile.writeText(array.toString())
-            tempFile.renameTo(recentFilesCacheFile)
-        } catch (e: Exception) {
-            // Ignore cache write errors
         }
     }
 
@@ -349,7 +351,8 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
     private val _showRecentFiles = mutableStateOf(settings.showRecentFiles)
     val showRecentFiles: Boolean by _showRecentFiles
 
-    val showQuickAccess: Boolean = true
+    private val _showQuickAccess = mutableStateOf(settings.showQuickAccess)
+    val showQuickAccess: Boolean by _showQuickAccess
 
     private val _showExternalStorage = mutableStateOf(settings.showExternalStorage)
     val showExternalStorage: Boolean by _showExternalStorage
@@ -519,15 +522,24 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private val directoryCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, List<FileItem>>>()
+    // LRU-capped at 50 entries — each holds a full List<FileItem> so must stay small.
+    // android.util.LruCache is natively thread-safe.
+    private val directoryCache = android.util.LruCache<String, Pair<Long, List<FileItem>>>(50)
+    private val folderItemCountCache = android.util.LruCache<String, Int>(1000)
 
     fun invalidateDirectoryCache(path: String? = null) {
+        folderItemCountCache.evictAll()
         if (path == null) {
-            directoryCache.clear()
+            directoryCache.evictAll()
+            rootCache = null
         } else {
             val norm = ShizukuManager.normalize(path)
             directoryCache.remove(norm)
             File(norm).parent?.let { directoryCache.remove(ShizukuManager.normalize(it)) }
+            val rootPath = ShizukuManager.normalize(Environment.getExternalStorageDirectory().absolutePath)
+            if (norm == rootPath) {
+                rootCache = null
+            }
         }
     }
 
@@ -588,14 +600,16 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
     // could briefly resurrect items mid-animation (since the physical file
     // op hadn't finished yet), then wipe them again once it did - the
     // "quickly removes, shows some back, then vanishes" glitch.
-    private var recycleBinBulkOperationActive = false
+    // AtomicBoolean so the watchdog coroutine (Dispatchers.Default) and the
+    // Main thread both see consistent state without race conditions.
+    private val recycleBinBulkOperationActive = java.util.concurrent.atomic.AtomicBoolean(false)
 
     fun loadRecycleBin() {
-        if (recycleBinBulkOperationActive) return
+        if (recycleBinBulkOperationActive.get()) return
         viewModelScope.launch(Dispatchers.IO) {
             val items = RecycleBinManager.listItems(getApplication())
             withContext(Dispatchers.Main) {
-                if (!recycleBinBulkOperationActive) {
+                if (!recycleBinBulkOperationActive.get()) {
                     recycleBinItems = items
                 }
             }
@@ -612,7 +626,7 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteRecycleBinItemsPermanently(items: Set<RecycledItem>) {
-        recycleBinBulkOperationActive = true
+        recycleBinBulkOperationActive.set(true)
         viewModelScope.launch(Dispatchers.Main) {
             val toDelete = items.toList()
             toDelete.forEach { item ->
@@ -625,12 +639,12 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
                 recycleBinItems = recycleBinItems.filter { it.id != item.id }
                 delay(10) // Small delay for visual separation
             }
-            recycleBinBulkOperationActive = false
+            recycleBinBulkOperationActive.set(false)
         }
     }
 
     fun emptyRecycleBinPermanently() {
-        recycleBinBulkOperationActive = true
+        recycleBinBulkOperationActive.set(true)
         viewModelScope.launch(Dispatchers.Main) {
             val toDelete = recycleBinItems.toList()
             toDelete.forEach { item ->
@@ -640,7 +654,7 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
                 recycleBinItems = recycleBinItems.filter { it.id != item.id }
                 delay(10)
             }
-            recycleBinBulkOperationActive = false
+            recycleBinBulkOperationActive.set(false)
         }
     }
 
@@ -648,7 +662,7 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
         if (items.isEmpty()) return
         val ids = items.map { it.id }.toSet()
         val names = items.map { it.originalName }
-        recycleBinBulkOperationActive = true
+        recycleBinBulkOperationActive.set(true)
 
         // Optimistic removal gives instant visual feedback with live item animation in RecycleBinScreen
         recycleBinItems = recycleBinItems.filter { it.id !in ids }
@@ -658,8 +672,8 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
         // Safety watchdog: ensures bulk operation guard is cleared even if the job fails unexpectedly
         viewModelScope.launch {
             delay(120_000)
-            if (recycleBinBulkOperationActive) {
-                recycleBinBulkOperationActive = false
+            if (recycleBinBulkOperationActive.get()) {
+                recycleBinBulkOperationActive.set(false)
                 loadRecycleBin()
             }
         }
@@ -747,36 +761,24 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
             }
             return try { scanSaf(path) } catch (_: Exception) { 0L }
         }
+        // Fast iterative scan with a limit to keep UI responsive and avoid thread starvation
         var totalSize = 0L
-        try {
-            val p = java.nio.file.Paths.get(path)
-            java.nio.file.Files.walkFileTree(p, object : java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
-                override fun visitFile(file: java.nio.file.Path, attrs: java.nio.file.attribute.BasicFileAttributes): java.nio.file.FileVisitResult {
-                    if (attrs.isRegularFile) {
-                        totalSize += attrs.size()
-                    }
-                    return java.nio.file.FileVisitResult.CONTINUE
-                }
-
-                override fun visitFileFailed(file: java.nio.file.Path, exc: java.io.IOException?): java.nio.file.FileVisitResult {
-                    return java.nio.file.FileVisitResult.CONTINUE
-                }
-            })
-            return totalSize
-        } catch (_: Exception) {}
-
-        // Fallback: scan via File.listFiles if NIO walk fails
-        fun scanDir(f: File) {
-            val children = f.listFiles() ?: return
+        val queue = java.util.ArrayDeque<File>()
+        queue.add(directory)
+        var filesCount = 0
+        val maxFilesToScan = 3000
+        while (!queue.isEmpty() && filesCount < maxFilesToScan) {
+            val current = queue.poll() ?: break
+            val children = current.listFiles() ?: continue
             for (child in children) {
+                filesCount++
                 if (child.isFile) {
                     totalSize += child.length()
-                } else if (child.isDirectory) {
-                    scanDir(child)
+                } else if (child.isDirectory && filesCount < maxFilesToScan) {
+                    queue.add(child)
                 }
             }
         }
-        scanDir(directory)
         return totalSize
     }
 
@@ -790,6 +792,8 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
 
     var isLoading by mutableStateOf(false)
     var isRefreshing by mutableStateOf(false)
+    var notificationRationaleRequested by mutableStateOf(false)
+    private var currentDirRawFiles: List<FileItem>? = null
 
     // Set whenever one of our own file jobs (delete/recycle/move/etc.) just
     // affected the currently-open folder. While inside this window, the
@@ -829,11 +833,13 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
         get() = computeSearchFilterCounts(searchResults)
 
     // path -> (lastModified at time of scan, computed recursive size). Lets
-    // repeated sorts/re-visits skip re-walking a folder that hasn't changed.
-    private val folderSizeCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Long>>()
+    // LRU-capped at 200 entries to prevent unbounded memory growth in long browsing sessions.
+    // android.util.LruCache is natively thread-safe for concurrent IO coroutines.
+    // key = absolutePath, value = (mtime, folderSize)
+    private val folderSizeCache = android.util.LruCache<String, Pair<Long, Long>>(200)
 
     fun clearFolderSizeCache() {
-        folderSizeCache.clear()
+        folderSizeCache.evictAll()
     }
 
     /** Fills in real recursive folder sizes (computed in parallel, cached by
@@ -846,12 +852,12 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
             async(Dispatchers.IO) {
                 if (!item.isDirectory) return@async item
                 val mtime = item.file.lastModified()
-                val cached = folderSizeCache[item.file.absolutePath]
+                val cached = folderSizeCache.get(item.file.absolutePath)
                 val size = if (cached != null && cached.first == mtime) {
                     cached.second
                 } else {
                     calculateFolderSize(item.file).also {
-                        folderSizeCache[item.file.absolutePath] = mtime to it
+                        folderSizeCache.put(item.file.absolutePath, mtime to it)
                     }
                 }
                 item.copy(size = size)
@@ -881,7 +887,9 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
 
     // Material Files style: map to track scroll positions per directory path,
     // so going back to a parent folder restores its previous scroll state.
-    private val pathScrollPositions = mutableMapOf<String, Pair<Int, Int>>()
+    // ConcurrentHashMap prevents rare ConcurrentModificationException when
+    // navigating quickly between directories.
+    private val pathScrollPositions = java.util.concurrent.ConcurrentHashMap<String, Pair<Int, Int>>()
 
     fun saveScrollPosition(path: String, index: Int, offset: Int) {
         if (path.isEmpty() || path == "recent") return
@@ -900,29 +908,61 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
     private var rootCache: List<FileItem>? = null
 
     fun preLoadRoot() {
-        if (rootCache != null) {
+        val rootPath = ShizukuManager.normalize(Environment.getExternalStorageDirectory().absolutePath)
+        val cached = rootCache
+        if (cached != null) {
+            val sortedCached = sortFileList(cached)
+            rootCache = sortedCached
             // If we have a cache, use it immediately to prevent jitter
-            if (currentPath == Environment.getExternalStorageDirectory().absolutePath && files.isEmpty()) {
-                files = rootCache!!
+            if (currentPath == rootPath && files.isEmpty() && loadJob?.isActive != true) {
+                files = sortedCached
             }
             return
         }
 
+        val capturedSortBy = sortBy
+        val capturedSortOrder = sortOrder
+        val capturedFoldersFirst = foldersFirst
+        val capturedShowHidden = showHiddenFiles
+        val capturedShowFolderSize = showFolderSize
+
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val root = Environment.getExternalStorageDirectory()
-                val rootFiles = root.listFiles()
-                    ?.filter { !it.name.startsWith(".") || showHiddenFiles }
-                    ?.map { FileItem(it) }
-                    ?.sortedWith(compareByDescending<FileItem> { it.isDirectory }.thenBy { it.name.lowercase() })
+                val rawFiles = root.listFiles()
+                    ?.filter { !it.name.startsWith(".") || capturedShowHidden }
+                    ?.map { file ->
+                        FileItem(
+                            file = file,
+                            itemCount = getItemCount(file, capturedShowHidden)
+                        )
+                    }
                     ?: emptyList()
 
-                rootCache = rootFiles
+                val sizedFiles = if (capturedSortBy == SortBy.SIZE || capturedShowFolderSize) {
+                    withFolderSizes(rawFiles)
+                } else {
+                    rawFiles
+                }
+                val rootFiles = sortFileList(sizedFiles)
 
-                // If we are currently at root and list is empty, update it
-                withContext(Dispatchers.Main) {
-                    if (currentPath == root.absolutePath && files.isEmpty()) {
-                        files = rootFiles
+                // Only cache/apply if sort/display settings didn't change mid-flight
+                if (sortBy == capturedSortBy &&
+                    sortOrder == capturedSortOrder &&
+                    foldersFirst == capturedFoldersFirst &&
+                    showHiddenFiles == capturedShowHidden &&
+                    showFolderSize == capturedShowFolderSize
+                ) {
+                    rootCache = rootFiles
+                    if (directoryCache.get(rootPath) == null) {
+                        directoryCache.put(rootPath, System.currentTimeMillis() to rootFiles)
+                    }
+
+                    // If we are currently at root and list is empty (and no explicit loadFiles is in flight), update it
+                    withContext(Dispatchers.Main) {
+                        if (currentPath == rootPath && files.isEmpty() && loadJob?.isActive != true) {
+                            files = rootFiles
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -940,8 +980,32 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
     private var pollJob: Job? = null
     private var watchedPath: String? = null
     private val watcherEvents = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+    @Volatile private var lastObserverEventTime = 0L
+    private var isAppInForeground = true
+
+    fun onAppForegrounded() {
+        if (!isAppInForeground) {
+            isAppInForeground = true
+            val path = currentPath
+            if (path.isNotEmpty() && currentZipFile == null && categoryFilterType == null) {
+                val isSaf = SafManager.isSafUri(path)
+                val isRestricted = !isSaf && isShizukuRestrictedPath(path)
+                val isRemote = isRemotePath(path)
+                val directory = File(path)
+                if (!isSaf && !isRestricted && !isRemote && directory.exists() && directory.isDirectory) {
+                    startWatchingDirectory(path)
+                }
+            }
+        }
+    }
+
+    fun onAppBackgrounded() {
+        isAppInForeground = false
+        stopWatchingDirectory()
+    }
 
     private fun startWatchingDirectory(path: String) {
+        if (!isAppInForeground) return
         if (watchedPath == path && (directoryObserver != null || pollJob != null)) return
         stopWatchingDirectory()
 
@@ -949,6 +1013,7 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
         if (!dir.exists() || !dir.isDirectory) return
 
         watchedPath = path
+        lastObserverEventTime = 0L
 
         val mask = android.os.FileObserver.CREATE or android.os.FileObserver.DELETE or
                 android.os.FileObserver.MODIFY or android.os.FileObserver.MOVED_FROM or
@@ -964,6 +1029,7 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                 object : android.os.FileObserver(dir, mask) {
                     override fun onEvent(event: Int, relativePath: String?) {
+                        lastObserverEventTime = android.os.SystemClock.elapsedRealtime()
                         watcherEvents.trySend(Unit)
                     }
                 }
@@ -971,6 +1037,7 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
                 @Suppress("DEPRECATION")
                 object : android.os.FileObserver(dir.absolutePath, mask) {
                     override fun onEvent(event: Int, relativePath: String?) {
+                        lastObserverEventTime = android.os.SystemClock.elapsedRealtime()
                         watcherEvents.trySend(Unit)
                     }
                 }
@@ -1006,9 +1073,14 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
         // behavior: a plain re-stat of the folder every second, independent
         // of any event delivery, so a downloading/incoming file's size just
         // reflects whatever is really on disk right now.
+        // When FileObserver is working, skip polling ticks if FileObserver delivered
+        // an event recently to avoid double-refreshes.
         pollJob = viewModelScope.launch {
             while (isActive) {
-                delay(1000)
+                delay(2000)
+                if (android.os.SystemClock.elapsedRealtime() - lastObserverEventTime < 3500L) {
+                    continue
+                }
                 if (currentPath == path && watchedPath == path && currentZipFile == null && categoryFilterType == null) {
                     silentRefresh(path)
                 }
@@ -1045,15 +1117,20 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
     private var categoryGeneration = 0
     internal fun getItemCount(file: File, showHiddenFiles: Boolean): Int? {
         if (!file.isDirectory) return null
+        val cacheKey = "${file.absolutePath}_${file.lastModified()}_$showHiddenFiles"
+        folderItemCountCache.get(cacheKey)?.let { return it }
+
         // File.list() (names only) is cheaper than File.listFiles() (stats every
         // entry into a File object) when all we need here is a count.
         val names = try { file.list() } catch (e: Exception) { null }
         if (names != null) {
-            return if (!showHiddenFiles) {
+            val count = if (!showHiddenFiles) {
                 names.count { !it.startsWith(".") }
             } else {
                 names.size
             }
+            folderItemCountCache.put(cacheKey, count)
+            return count
         }
 
         // Fallback for restricted folders (Android/data, Android/obb)
@@ -1072,14 +1149,18 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
                     val process = ShizukuManager.newProcess(arrayOf("sh", "-c", cmd), null, null)
                     val output = process.inputStream.bufferedReader().readText().trim()
                     process.waitFor()
-                    output.toIntOrNull() ?: 0
+                    val count = output.toIntOrNull() ?: 0
+                    folderItemCountCache.put(cacheKey, count)
+                    count
                 } catch (e: Exception) {
                     0
                 }
             } else if (SafManager.hasPermission(getApplication(), path)) {
                 return try {
                     val safResults = SafManager.listFiles(getApplication(), path)
-                    if (showHiddenFiles) safResults.size else safResults.count { !it.name.startsWith(".") }
+                    val count = if (showHiddenFiles) safResults.size else safResults.count { !it.name.startsWith(".") }
+                    folderItemCountCache.put(cacheKey, count)
+                    count
                 } catch (e: Exception) { 0 }
             }
         }
@@ -1257,7 +1338,7 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
                             errorMessage = "Operation failed: ${result.error ?: "Unknown error"}"
                         }
                         if (job.type is dev.narayan.rose.filejob.FileJobType.Restore) {
-                            recycleBinBulkOperationActive = false
+                            recycleBinBulkOperationActive.set(false)
                             loadRecycleBin()
                         }
                     }
@@ -1265,10 +1346,6 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
 
                 val affectedPaths = job.completedPaths
                 if (affectedPaths.isNotEmpty()) {
-                    // Give the LazyColumn's own removal animation room to play
-                    // out before the folder watcher's next silentRefresh tick.
-                    suppressSilentRefreshUntil = System.currentTimeMillis() + 1200
-
                     // Optimistically decrement category counts for files we know
                     // were actually removed (Delete/Recycle). Re-querying MediaStore
                     // right away instead used to show the stale, pre-delete count for
@@ -1321,12 +1398,15 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
                                 File(p).parent?.let { invalidateDirectoryCache(it) }
                             }
                             searchResults.removeAll { it.file.absolutePath in affectedPaths }
+                            if (currentPath.isNotEmpty() && currentZipFile == null && categoryFilterType == null) {
+                                loadFiles(currentPath, isManualRefresh = true, showLoading = false)
+                            }
                         }
 
                         // If a recycle/restore happened, refresh the bin items too
                         if (job.type is dev.narayan.rose.filejob.FileJobType.Recycle ||
                             job.type is dev.narayan.rose.filejob.FileJobType.Restore) {
-                            recycleBinBulkOperationActive = false
+                            recycleBinBulkOperationActive.set(false)
                             loadRecycleBin()
                         }
                     }
@@ -1544,7 +1624,8 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setShowQuickAccess(enabled: Boolean) {
-        settings.showQuickAccess = true
+        settings.showQuickAccess = enabled
+        _showQuickAccess.value = enabled
     }
 
     fun setShowExternalStorage(enabled: Boolean) {
@@ -1580,7 +1661,22 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleHiddenFiles() {
         showHiddenFiles = !showHiddenFiles
         settings.showHiddenFiles = showHiddenFiles
-        loadFiles(currentPath)
+        val raw = currentDirRawFiles
+        if (raw != null && currentPath.isNotEmpty() && currentZipFile == null && categoryFilterType == null) {
+            val filtered = if (!showHiddenFiles) raw.filter { !it.name.startsWith(".") } else raw
+            val sized = if (sortBy == SortBy.SIZE || showFolderSize) {
+                filtered.map { item ->
+                    if (item.isDirectory) {
+                        val cached = folderSizeCache.get(item.file.absolutePath)
+                        if (cached != null) item.copy(size = cached.second) else item
+                    } else item
+                }
+            } else filtered
+            files = sortFileList(sized)
+            directoryCache.put(currentPath, System.currentTimeMillis() to files)
+        } else {
+            loadFiles(currentPath, showLoading = false)
+        }
     }
 
     fun setSortOrder(sort: SortBy) {
@@ -1609,12 +1705,18 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
             // Recent files should not be manually sorted as per requirements
         } else {
             // Re-sort what's already in memory right away so the change is visible
-            // instantly, every time. Only Sort by Size needs a background reload
-            // to fetch recursive folder sizes; for all other sorts, in-memory re-sort
-            // is authoritative, instant, and prevents laggy double-animation.
+            // instantly, every time. Only compute missing folder sizes in the background
+            // if needed without wiping the cache or blocking the list.
             files = sortFileList(files)
             if (sortBy == SortBy.SIZE) {
-                loadFiles(currentPath, showLoading = false, isManualRefresh = true)
+                val needFolderSizes = files.any { it.isDirectory && (folderSizeCache.get(it.file.absolutePath) == null || it.size == 0L) }
+                if (needFolderSizes) {
+                    viewModelScope.launch {
+                        val sized = withFolderSizes(files)
+                        files = sortFileList(sized)
+                        directoryCache.put(currentPath, System.currentTimeMillis() to files)
+                    }
+                }
             }
         }
     }
@@ -1700,34 +1802,35 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        // Directory Cache: strictly for restricted paths (Android/data and obb) to make back-and-forth navigation instant.
-        // Normal paths (Downloads, DCIM, etc.) are never cached to guarantee fresh results and prevent double-animation.
-        val isRestrictedFolder = isShizukuRestrictedPath(normalizedPath)
-        val cached = if (!isManualRefresh && isRestrictedFolder) directoryCache[normalizedPath] else null
-        if (cached != null && System.currentTimeMillis() - cached.first < 60_000L) {
+        // Directory Cache: makes back-and-forth navigation instant for both normal and restricted paths.
+        val cached = if (!isManualRefresh) directoryCache.get(normalizedPath) else null
+        if (cached != null) {
             currentPath = normalizedPath
             files = sortFileList(cached.second)
-            isLoading = false
             accessDenied = false
-            return
-        }
-
-        // Material Files style: if navigating to a new path, open it instantly, clear
-        // current files, and show a loading spinner if the scan takes more than a moment.
-        loadJob?.cancel()
-        accessDenied = false
-        if (normalizedPath != currentPath) {
-            currentPath = normalizedPath
-            files = emptyList()
-            isLoading = true
+            val age = System.currentTimeMillis() - cached.first
+            // If cache is fresh (< 8 seconds), use it immediately and skip hitting the disk
+            if (age < 8_000L) {
+                isLoading = false
+                return
+            }
+            // Stale cache: display cached files immediately (0ms visual load), revalidate in background without wiping UI
+            isLoading = false
         } else {
-            if (isManualRefresh) isRefreshing = true else if (showLoading) isLoading = true
+            // No cache: clear and show loading if navigating to a new path
+            if (normalizedPath != currentPath) {
+                currentPath = normalizedPath
+                files = emptyList()
+                isLoading = true
+            } else {
+                if (isManualRefresh) isRefreshing = true else if (showLoading) isLoading = true
+            }
         }
 
         loadJob?.cancel()
         val requestGeneration = ++filesGeneration
         if (isManualRefresh) {
-            folderSizeCache.clear()
+            clearFolderSizeCache()
         }
         loadJob = viewModelScope.launch {
             try {
@@ -1762,19 +1865,8 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
 
                         if (rawFiles != null) {
                             // Normal access worked
-                            val filteredFiles = if (!showHiddenFiles) {
-                                rawFiles.filter { !it.name.startsWith(".") }
-                            } else {
-                                rawFiles.toList()
-                            }
-
-                            // Per-item counts are independent of each other, so fan them
-                            // out instead of doing thousands of sequential listFiles()
-                            // calls one after another - that's what was stalling first
-                            // paint on folders with many subfolders. Already inside
-                            // withContext(Dispatchers.IO) above, so this stays on IO.
-                            val fileList = coroutineScope {
-                                filteredFiles.map { file ->
+                            val allItems = coroutineScope {
+                                rawFiles.map { file ->
                                     async {
                                         FileItem(
                                             file = file,
@@ -1783,11 +1875,18 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
                                     }
                                 }.awaitAll()
                             }
+                            currentDirRawFiles = allItems
+
+                            val filteredFiles = if (!showHiddenFiles) {
+                                allItems.filter { !it.name.startsWith(".") }
+                            } else {
+                                allItems
+                            }
 
                             val sizedFileList = if (sortBy == SortBy.SIZE || showFolderSize) {
-                                withFolderSizes(fileList)
+                                withFolderSizes(filteredFiles)
                             } else {
-                                fileList
+                                filteredFiles
                             }
 
                             sortFileList(sizedFileList)
@@ -1874,8 +1973,8 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
                     files = result
                     isLoading = false
                     isRefreshing = false
-                    if (!accessDenied && isRestricted) {
-                        directoryCache[normalizedPath] = System.currentTimeMillis() to result
+                    if (!accessDenied) {
+                        directoryCache.put(normalizedPath, System.currentTimeMillis() to result)
                     }
                     if (normalizedPath == Environment.getExternalStorageDirectory().absolutePath) {
                         rootCache = result
@@ -1924,12 +2023,23 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
         // Set immediately so UI transitions to searching state without blank/no-results flicker
         isRecursiveSearching = true
 
-        // Instant in-memory results if categoryFiles is already loaded
+        // Instant in-memory results if categoryFiles or files is already loaded
         if (filterType != null && categoryFiles.isNotEmpty()) {
             val instantMatches = categoryFiles.filter {
                 it.name.contains(query, ignoreCase = true) &&
                 (bucketId == null || it.bucketId == bucketId) &&
                 it.matchesCategory(filterType)
+            }.sortedWith(
+                compareByDescending<FileItem> { it.isDirectory }
+                    .thenByDescending { it.name.equals(query, ignoreCase = true) }
+                    .thenByDescending { it.name.startsWith(query, ignoreCase = true) }
+                    .thenBy { it.name.lowercase() }
+            )
+            searchResults.clear()
+            searchResults.addAll(instantMatches)
+        } else if (filterType == null && files.isNotEmpty()) {
+            val instantMatches = files.filter {
+                it.name.contains(query, ignoreCase = true)
             }.sortedWith(
                 compareByDescending<FileItem> { it.isDirectory }
                     .thenByDescending { it.name.equals(query, ignoreCase = true) }
@@ -2006,7 +2116,7 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
                 // Category type filter (if searching within a category)
                 if (filterType != null) {
                     val catClause = when (filterType) {
-                        FileType.IMAGE -> "(${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE} OR ${MediaStore.MediaColumns.DATA} LIKE '%.jpg' OR ${MediaStore.MediaColumns.DATA} LIKE '%.jpeg' OR ${MediaStore.MediaColumns.DATA} LIKE '%.png' OR ${MediaStore.MediaColumns.DATA} LIKE '%.webp')"
+                        FileType.IMAGE -> "(${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE} OR ${MediaStore.MediaColumns.DATA} LIKE '%.jpg' OR ${MediaStore.MediaColumns.DATA} LIKE '%.jpeg' OR ${MediaStore.MediaColumns.DATA} LIKE '%.png' OR ${MediaStore.MediaColumns.DATA} LIKE '%.webp' OR ${MediaStore.MediaColumns.DATA} LIKE '%.avif' OR ${MediaStore.MediaColumns.DATA} LIKE '%.AVIF' OR ${MediaStore.MediaColumns.DATA} LIKE '%.heic' OR ${MediaStore.MediaColumns.DATA} LIKE '%.HEIC' OR ${MediaStore.MediaColumns.MIME_TYPE} = 'image/avif')"
                         FileType.VIDEO -> "(${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO} OR ${MediaStore.MediaColumns.DATA} LIKE '%.mp4' OR ${MediaStore.MediaColumns.DATA} LIKE '%.mkv')"
                         FileType.AUDIO -> "(${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO} OR ${MediaStore.MediaColumns.DATA} LIKE '%.mp3' OR ${MediaStore.MediaColumns.DATA} LIKE '%.m4a')"
                         FileType.PDF -> "(${MediaStore.Files.FileColumns.MIME_TYPE} = 'application/pdf' OR ${MediaStore.MediaColumns.DATA} LIKE '%.pdf')"
@@ -2179,6 +2289,17 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
         val requestGeneration = ++filesGeneration
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                val localFile = MainActivity.resolveUriToFile(context, uri)
+                if (localFile != null && localFile.exists() && localFile.canRead()) {
+                    withContext(Dispatchers.Main) {
+                        if (requestGeneration == filesGeneration) {
+                            currentZipSourcePath = uri.toString()
+                            openArchive(localFile)
+                        }
+                    }
+                    return@launch
+                }
+
                 val displayName = getFileNameFromUri(uri) ?: "shared_archive"
                 val extFromName = displayName.substringAfterLast('.', "").lowercase()
                 val mime = try { context.contentResolver.getType(uri) } catch (e: Exception) { null }
@@ -2191,10 +2312,9 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
                 val baseName = if (displayName.contains(".")) displayName.substringBeforeLast('.') else displayName
                 val safeBase = baseName.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(50)
 
+                CacheCleaner.cleanViewArchives(context)
                 val viewArchivesRoot = File(context.cacheDir, "view_archives")
-                if (viewArchivesRoot.exists()) {
-                    viewArchivesRoot.listFiles()?.forEach { runCatching { it.deleteRecursively() } }
-                }
+                viewArchivesRoot.mkdirs()
                 val targetDir = File(viewArchivesRoot, "${System.currentTimeMillis()}")
                 targetDir.mkdirs()
                 val tempFile = File(targetDir, "$safeBase.$effectiveExt")
@@ -2604,8 +2724,12 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearClipboard() {
+        val oldZip = clipboardSourceZip
         clipboardFiles.clear()
         clipboardSourceZip = null
+        if (oldZip != null && oldZip.absolutePath != currentZipFile?.absolutePath) {
+            cleanupActiveArchiveCache(oldZip)
+        }
     }
 
     fun selectAll(currentFiles: List<FileItem>) {
@@ -2700,8 +2824,12 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 } catch (e: Exception) {}
                 withContext(Dispatchers.Main) {
+                    val oldZip = clipboardSourceZip
                     clipboardFiles.clear()
                     clipboardSourceZip = null
+                    if (oldZip != null && oldZip.absolutePath != currentZipFile?.absolutePath) {
+                        cleanupActiveArchiveCache(oldZip)
+                    }
                     invalidateDirectoryCache(targetDir)
                     loadFiles(targetDir, isManualRefresh = true, showLoading = false)
                     isLoading = false
@@ -2913,6 +3041,9 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun cleanupActiveArchiveCache(zipFile: File?) {
         if (zipFile != null && zipFile.absolutePath.contains("view_archives")) {
+            if (clipboardSourceZip != null && clipboardSourceZip?.absolutePath == zipFile.absolutePath) {
+                return
+            }
             viewModelScope.launch(Dispatchers.IO) {
                 runCatching {
                     val sessionDir = zipFile.parentFile
@@ -3314,7 +3445,15 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
         private set
 
     private var categoryJob: Job? = null
-    private val categoryCache = mutableMapOf<Pair<FileType, String?>, List<FileItem>>()
+    private val categoryCache = object : LinkedHashMap<Pair<FileType, String?>, List<FileItem>>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<FileType, String?>, List<FileItem>>?): Boolean {
+            val shouldRemove = size > 8
+            if (shouldRemove && eldest != null) {
+                categoryCacheTime.remove(eldest.key)
+            }
+            return shouldRemove
+        }
+    }
     private val categoryCacheTime = mutableMapOf<Pair<FileType, String?>, Long>()
 
     fun invalidateCategoryCache(type: FileType? = null) {
@@ -3383,7 +3522,7 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
                 "${MediaStore.MediaColumns.DATA} IS NOT NULL AND ($noHiddenSelection)"
             }
 
-            val imageExts = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif")
+            val imageExts = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif", "avif", "avifs")
             val videoExts = setOf("mp4", "mkv", "mov", "avi", "3gp", "flv", "wmv")
             val audioExts = setOf("mp3", "wav", "ogg", "m4a", "flac", "aac")
             val zipExts = setOf("zip", "rar", "7z", "tar", "gz")
@@ -3524,7 +3663,7 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 var categorySelection = when (type) {
-                    FileType.IMAGE -> "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE} OR ${MediaStore.MediaColumns.DATA} LIKE '%.jpg' OR ${MediaStore.MediaColumns.DATA} LIKE '%.jpeg' OR ${MediaStore.MediaColumns.DATA} LIKE '%.png' OR ${MediaStore.MediaColumns.DATA} LIKE '%.webp' OR ${MediaStore.MediaColumns.DATA} LIKE '%.JPG' OR ${MediaStore.MediaColumns.DATA} LIKE '%.JPEG'"
+                    FileType.IMAGE -> "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE} OR ${MediaStore.MediaColumns.DATA} LIKE '%.jpg' OR ${MediaStore.MediaColumns.DATA} LIKE '%.jpeg' OR ${MediaStore.MediaColumns.DATA} LIKE '%.png' OR ${MediaStore.MediaColumns.DATA} LIKE '%.webp' OR ${MediaStore.MediaColumns.DATA} LIKE '%.avif' OR ${MediaStore.MediaColumns.DATA} LIKE '%.AVIF' OR ${MediaStore.MediaColumns.DATA} LIKE '%.heic' OR ${MediaStore.MediaColumns.DATA} LIKE '%.HEIC' OR ${MediaStore.MediaColumns.DATA} LIKE '%.JPG' OR ${MediaStore.MediaColumns.DATA} LIKE '%.JPEG' OR ${MediaStore.MediaColumns.MIME_TYPE} = 'image/avif'"
                     FileType.VIDEO -> "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO} OR ${MediaStore.MediaColumns.DATA} LIKE '%.mp4' OR ${MediaStore.MediaColumns.DATA} LIKE '%.mkv' OR ${MediaStore.MediaColumns.DATA} LIKE '%.MP4'"
                     FileType.AUDIO -> "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO} OR ${MediaStore.MediaColumns.DATA} LIKE '%.mp3' OR ${MediaStore.MediaColumns.DATA} LIKE '%.m4a' OR ${MediaStore.MediaColumns.DATA} LIKE '%.MP3'"
                     FileType.PDF -> "${MediaStore.Files.FileColumns.MIME_TYPE} = 'application/pdf' OR ${MediaStore.MediaColumns.DATA} LIKE '%.pdf' OR ${MediaStore.MediaColumns.DATA} LIKE '%.PDF'"
@@ -4443,6 +4582,14 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun installApk(file: File) {
         val context = getApplication<Application>()
+
+        // Verify downloaded APK package matches our app package name before attempting install
+        val archiveInfo = context.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+        if (archiveInfo == null || archiveInfo.packageName != context.packageName) {
+            updateDownloadState = UpdateDownloadState.Error("Invalid or corrupted update package")
+            runCatching { file.delete() }
+            return
+        }
 
         // Same "allow installs from this source" gate the app already uses when
         // opening a local .apk from the file list - required on API 26+ before

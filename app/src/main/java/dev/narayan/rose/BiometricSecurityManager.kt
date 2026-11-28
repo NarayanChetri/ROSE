@@ -11,7 +11,11 @@ object BiometricSecurityManager {
     fun isBiometricAvailable(context: Context): Boolean {
         return try {
             val biometricManager = BiometricManager.from(context)
-            val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.BIOMETRIC_WEAK
+            // Include DEVICE_CREDENTIAL so users who have a PIN but no fingerprint/face
+            // can still use the app lock feature.
+            val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                    BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
             biometricManager.canAuthenticate(authenticators) == BiometricManager.BIOMETRIC_SUCCESS
         } catch (e: Exception) {
             false
@@ -28,11 +32,18 @@ object BiometricSecurityManager {
     ) {
         try {
             val executor = ContextCompat.getMainExecutor(activity)
+            // Allow DEVICE_CREDENTIAL (PIN/pattern/password) as a fallback so
+            // users without enrolled biometrics aren't locked out of the app.
+            // Note: setNegativeButtonText must NOT be set when DEVICE_CREDENTIAL
+            // is included — the system provides its own cancel/switch button.
             val promptInfo = BiometricPrompt.PromptInfo.Builder()
                 .setTitle(title)
                 .setSubtitle(subtitle)
-                .setNegativeButtonText(activity.getString(R.string.action_cancel))
-                .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.BIOMETRIC_WEAK)
+                .setAllowedAuthenticators(
+                    BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                    BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                )
                 .build()
 
             val prompt = BiometricPrompt(activity, executor, object : BiometricPrompt.AuthenticationCallback() {

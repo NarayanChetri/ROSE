@@ -17,8 +17,8 @@ import java.nio.file.StandardCopyOption
 
 object TextEncodingHelper {
 
-    // 5 MB limit for full in-memory interactive editing
-    const val MAX_EDIT_BYTES = 5L * 1024L * 1024L
+    // 2 MB limit for full in-memory interactive editing (prevents Android text engine lockup)
+    const val MAX_EDIT_BYTES = 2L * 1024L * 1024L
 
     data class LoadedText(
         val content: String,

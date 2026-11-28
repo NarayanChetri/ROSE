@@ -1,6 +1,16 @@
 package dev.narayan.rose.document
 
 import android.content.Context
+import android.graphics.Typeface
+import android.text.Editable
+import android.text.Spannable
+import android.text.TextWatcher
+import android.text.style.BackgroundColorSpan
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
+import android.util.TypedValue
+import android.view.inputmethod.EditorInfo
+import android.widget.EditText
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
@@ -11,19 +21,25 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.scrollBy
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.relocation.BringIntoViewResponder
 import androidx.compose.foundation.relocation.bringIntoViewResponder
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -40,12 +56,9 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -55,6 +68,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -67,11 +81,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import kotlin.math.roundToInt
 import dev.narayan.rose.ArchiveManager
 import dev.narayan.rose.R
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -79,7 +94,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.InputStream
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -97,13 +112,9 @@ fun DocumentScreen(
     val searchFocusRequester = remember { FocusRequester() }
 
     var isLoading by remember { mutableStateOf(true) }
+    var loadProgressText by remember { mutableStateOf<String?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
-    var content by rememberSaveable { mutableStateOf("") }
-    var originalContent by rememberSaveable { mutableStateOf("") }
-    var charsetName by rememberSaveable { mutableStateOf("UTF-8") }
-    var lineEnding by rememberSaveable { mutableStateOf(LineEnding.LF) }
-    var byteSize by rememberSaveable { mutableStateOf(0L) }
-    var isTruncated by rememberSaveable { mutableStateOf(false) }
+    var documentData by remember { mutableStateOf<DocumentData?>(null) }
 
     var currentMode by rememberSaveable { mutableStateOf(initialMode) }
     var wordWrap by rememberSaveable { mutableStateOf(true) }
@@ -114,16 +125,29 @@ fun DocumentScreen(
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var currentMatchIndex by rememberSaveable { mutableStateOf(0) }
 
-    val searchMatches = remember(content, searchQuery, isSearching) {
-        if (!isSearching || searchQuery.isBlank()) emptyList()
+    var showInfoDialog by remember { mutableStateOf(false) }
+    var showUnsavedDialog by remember { mutableStateOf(false) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
+    var isSaving by remember { mutableStateOf(false) }
+    var isDirty by remember { mutableStateOf(false) }
+
+    // Callback to extract edited text from the active editor
+    var getActiveEditorText by remember { mutableStateOf<(() -> String)?>(null) }
+
+    // Fast search match calculation
+    val currentContent = documentData?.content ?: ""
+    val searchMatches = remember(currentContent, searchQuery, isSearching) {
+        if (!isSearching || searchQuery.isBlank() || currentContent.isEmpty()) emptyList()
         else {
-            val matches = mutableListOf<Int>()
+            val matches = ArrayList<Int>(64)
             var idx = 0
-            while (idx < content.length) {
-                val found = content.indexOf(searchQuery, idx, ignoreCase = true)
+            val len = currentContent.length
+            val qLen = searchQuery.length.coerceAtLeast(1)
+            while (idx < len && matches.size < 500) {
+                val found = currentContent.indexOf(searchQuery, idx, ignoreCase = true)
                 if (found == -1) break
                 matches.add(found)
-                idx = found + searchQuery.length.coerceAtLeast(1)
+                idx = found + qLen
             }
             matches
         }
@@ -142,18 +166,19 @@ fun DocumentScreen(
         }
     }
 
-    var showInfoDialog by remember { mutableStateOf(false) }
-    var showUnsavedDialog by remember { mutableStateOf(false) }
-    var showOverflowMenu by remember { mutableStateOf(false) }
-    var isSaving by remember { mutableStateOf(false) }
-
-    val isDirty by remember { derivedStateOf { content != originalContent } }
-
-    // Load file content on background thread
+    // Load file content on background thread (safe, non-blocking, and cancellable)
     LaunchedEffect(source) {
         isLoading = true
         errorMessage = null
+        documentData = null
+        isDirty = false
+        loadProgressText = context.getString(R.string.doc_loading)
+
         try {
+            // Give the enter transition animation time to complete cleanly at 60fps
+            delay(200)
+
+            loadProgressText = "Reading document…"
             val loaded = withContext(Dispatchers.IO) {
                 when (source) {
                     is DocumentSource.FileSource -> {
@@ -178,13 +203,22 @@ fun DocumentScreen(
                 }
             }
 
-            content = loaded.content
-            originalContent = loaded.content
-            charsetName = loaded.charsetName
-            lineEnding = loaded.lineEnding
-            byteSize = loaded.byteSize
-            isTruncated = loaded.isTruncated
+            loadProgressText = "Preparing lines…"
+            val doc = withContext(Dispatchers.Default) {
+                DocumentData.create(
+                    content = loaded.content,
+                    charsetName = loaded.charsetName,
+                    lineEnding = loaded.lineEnding,
+                    byteSize = loaded.byteSize,
+                    isTruncated = loaded.isTruncated
+                )
+            }
+
+            documentData = doc
             isLoading = false
+        } catch (e: CancellationException) {
+            // Cancelled cleanly when user clicked Back or Cancel
+            throw e
         } catch (e: Exception) {
             errorMessage = e.message ?: "Failed to open document"
             isLoading = false
@@ -193,6 +227,10 @@ fun DocumentScreen(
 
     fun handleBack() {
         when {
+            isLoading -> {
+                // Instantly cancel loading and return
+                onBack()
+            }
             isSearching -> {
                 isSearching = false
                 searchQuery = ""
@@ -212,7 +250,7 @@ fun DocumentScreen(
         }
     }
 
-    // Protect unsaved changes on back / return to view mode first
+    // Protect unsaved changes on back / return to view mode first / cancel loading
     BackHandler {
         handleBack()
     }
@@ -223,6 +261,9 @@ fun DocumentScreen(
             return
         }
 
+        val doc = documentData ?: return
+        val textToSave = getActiveEditorText?.invoke() ?: doc.content
+
         isSaving = true
         scope.launch(Dispatchers.IO) {
             val result = when (source) {
@@ -230,18 +271,18 @@ fun DocumentScreen(
                     TextEncodingHelper.saveFile(
                         context = context,
                         targetFile = source.file,
-                        content = content,
-                        charsetName = charsetName,
-                        lineEnding = lineEnding
+                        content = textToSave,
+                        charsetName = doc.charsetName,
+                        lineEnding = doc.lineEnding
                     )
                 }
                 is DocumentSource.UriSource -> {
                     TextEncodingHelper.saveUri(
                         context = context,
                         targetUri = source.uri,
-                        content = content,
-                        charsetName = charsetName,
-                        lineEnding = lineEnding
+                        content = textToSave,
+                        charsetName = doc.charsetName,
+                        lineEnding = doc.lineEnding
                     )
                 }
                 is DocumentSource.VirtualZipSource -> {
@@ -249,22 +290,33 @@ fun DocumentScreen(
                 }
             }
 
-            withContext(Dispatchers.Main) {
-                isSaving = false
-                result.fold(
-                    onSuccess = {
-                        originalContent = content
-                        Toast.makeText(context, R.string.doc_saved_success, Toast.LENGTH_SHORT).show()
-                        onComplete()
-                    },
-                    onFailure = { error ->
-                        Toast.makeText(
-                            context,
-                            context.getString(R.string.doc_save_failed, error.message ?: ""),
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                )
+            if (result.isSuccess) {
+                val newDoc = withContext(Dispatchers.Default) {
+                    DocumentData.create(
+                        content = textToSave,
+                        charsetName = doc.charsetName,
+                        lineEnding = doc.lineEnding,
+                        byteSize = textToSave.toByteArray().size.toLong(),
+                        isTruncated = false
+                    )
+                }
+                withContext(Dispatchers.Main) {
+                    documentData = newDoc
+                    isDirty = false
+                    isSaving = false
+                    Toast.makeText(context, R.string.doc_saved_success, Toast.LENGTH_SHORT).show()
+                    onComplete()
+                }
+            } else {
+                withContext(Dispatchers.Main) {
+                    isSaving = false
+                    val error = result.exceptionOrNull()
+                    Toast.makeText(
+                        context,
+                        context.getString(R.string.doc_save_failed, error?.message ?: ""),
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         }
     }
@@ -308,7 +360,6 @@ fun DocumentScreen(
 
                     Spacer(modifier = Modifier.height(16.dp))
 
-                    // Title
                     Text(
                         text = stringResource(R.string.doc_unsaved_title),
                         style = MaterialTheme.typography.headlineSmall,
@@ -319,7 +370,6 @@ fun DocumentScreen(
 
                     Spacer(modifier = Modifier.height(16.dp))
 
-                    // File Badge Card
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.5f),
                         shape = RoundedCornerShape(14.dp),
@@ -356,7 +406,6 @@ fun DocumentScreen(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Description
                     Text(
                         text = stringResource(R.string.doc_unsaved_message, source.title),
                         style = MaterialTheme.typography.bodyMedium,
@@ -367,12 +416,10 @@ fun DocumentScreen(
 
                     Spacer(modifier = Modifier.height(24.dp))
 
-                    // Action Buttons - Clean Modern Vertical Stack
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        // 1. Save (Primary filled button)
                         Button(
                             onClick = {
                                 showUnsavedDialog = false
@@ -403,11 +450,10 @@ fun DocumentScreen(
                             )
                         }
 
-                        // 2. Discard (Outlined destructive button)
                         OutlinedButton(
                             onClick = {
                                 showUnsavedDialog = false
-                                content = originalContent
+                                isDirty = false
                                 keyboardController?.hide()
                                 currentMode = DocumentMode.VIEW
                             },
@@ -433,7 +479,6 @@ fun DocumentScreen(
                             )
                         }
 
-                        // 3. Keep Editing (Subtle text button)
                         TextButton(
                             onClick = { showUnsavedDialog = false },
                             modifier = Modifier
@@ -457,9 +502,16 @@ fun DocumentScreen(
     }
 
     // Document Details / Stats Dialog
-    if (showInfoDialog) {
-        val stats = remember(content, byteSize, charsetName, lineEnding) {
-            DocumentStats.compute(content, byteSize, charsetName, lineEnding)
+    if (showInfoDialog && documentData != null) {
+        val doc = documentData!!
+        val stats = remember(doc) {
+            DocumentStats.compute(
+                text = doc.content,
+                byteSize = doc.byteSize,
+                encoding = doc.charsetName,
+                lineEnding = doc.lineEnding,
+                lineCount = doc.lineCount
+            )
         }
 
         AlertDialog(
@@ -539,6 +591,7 @@ fun DocumentScreen(
                         }
                         Text(
                             text = when {
+                                isLoading -> loadProgressText ?: stringResource(R.string.doc_loading)
                                 isMarkdownFile && currentMode == DocumentMode.VIEW -> stringResource(R.string.doc_markdown_reader)
                                 currentMode == DocumentMode.VIEW -> "Text Viewer"
                                 else -> stringResource(R.string.doc_text_editor)
@@ -549,9 +602,7 @@ fun DocumentScreen(
                     }
                 },
                 navigationIcon = {
-                    IconButton(onClick = {
-                        handleBack()
-                    }) {
+                    IconButton(onClick = { handleBack() }) {
                         Icon(
                             Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = stringResource(R.string.content_desc_back)
@@ -559,126 +610,128 @@ fun DocumentScreen(
                     }
                 },
                 actions = {
-                    // Search toggle
-                    IconButton(onClick = {
-                        isSearching = !isSearching
-                        if (!isSearching) {
-                            searchQuery = ""
-                            keyboardController?.hide()
-                        }
-                    }) {
-                        Icon(
-                            imageVector = Icons.Default.Search,
-                            contentDescription = stringResource(R.string.action_search),
-                            tint = if (isSearching) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-
-                    // Edit button (only visible in VIEW mode)
-                    if (currentMode == DocumentMode.VIEW) {
+                    if (!isLoading && errorMessage == null) {
+                        // Search toggle
                         IconButton(onClick = {
-                            currentMode = DocumentMode.EDIT
+                            isSearching = !isSearching
+                            if (!isSearching) {
+                                searchQuery = ""
+                                keyboardController?.hide()
+                            }
                         }) {
                             Icon(
-                                imageVector = Icons.Default.Edit,
-                                contentDescription = stringResource(R.string.doc_edit),
-                                tint = MaterialTheme.colorScheme.onSurface
+                                imageVector = Icons.Default.Search,
+                                contentDescription = stringResource(R.string.action_search),
+                                tint = if (isSearching) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                             )
                         }
-                    }
 
-                    // Save button
-                    if (!source.isReadOnly && currentMode == DocumentMode.EDIT) {
-                        IconButton(
-                            onClick = { saveDocument() },
-                            enabled = isDirty && !isSaving
-                        ) {
-                            if (isSaving) {
-                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                            } else {
+                        // Edit button (only visible in VIEW mode)
+                        if (currentMode == DocumentMode.VIEW) {
+                            IconButton(onClick = {
+                                currentMode = DocumentMode.EDIT
+                            }) {
                                 Icon(
-                                    imageVector = Icons.Default.Save,
-                                    contentDescription = stringResource(R.string.doc_save),
-                                    tint = if (isDirty) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                    imageVector = Icons.Default.Edit,
+                                    contentDescription = stringResource(R.string.doc_edit),
+                                    tint = MaterialTheme.colorScheme.onSurface
                                 )
                             }
                         }
-                    }
 
-                    // Overflow Menu
-                    Box {
-                        IconButton(onClick = { showOverflowMenu = true }) {
-                            Icon(Icons.Default.MoreVert, contentDescription = stringResource(R.string.content_desc_more_options))
+                        // Save button (only in EDIT mode)
+                        if (!source.isReadOnly && currentMode == DocumentMode.EDIT) {
+                            IconButton(
+                                onClick = { saveDocument() },
+                                enabled = isDirty && !isSaving
+                            ) {
+                                if (isSaving) {
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.Save,
+                                        contentDescription = stringResource(R.string.doc_save),
+                                        tint = if (isDirty) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                    )
+                                }
+                            }
                         }
-                        DropdownMenu(
-                            expanded = showOverflowMenu,
-                            onDismissRequest = { showOverflowMenu = false }
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.doc_info)) },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    showInfoDialog = true
-                                },
-                                leadingIcon = { Icon(Icons.Default.Info, contentDescription = null) }
-                            )
-                            if (currentMode == DocumentMode.EDIT) {
+
+                        // Overflow Menu
+                        Box {
+                            IconButton(onClick = { showOverflowMenu = true }) {
+                                Icon(Icons.Default.MoreVert, contentDescription = stringResource(R.string.content_desc_more_options))
+                            }
+                            DropdownMenu(
+                                expanded = showOverflowMenu,
+                                onDismissRequest = { showOverflowMenu = false }
+                            ) {
                                 DropdownMenuItem(
-                                    text = {
-                                        Text(if (wordWrap) "${stringResource(R.string.doc_word_wrap)}: ON" else "${stringResource(R.string.doc_word_wrap)}: OFF")
-                                    },
+                                    text = { Text(stringResource(R.string.doc_info)) },
                                     onClick = {
-                                        wordWrap = !wordWrap
                                         showOverflowMenu = false
+                                        showInfoDialog = true
                                     },
-                                    leadingIcon = { Icon(Icons.Default.WrapText, contentDescription = null) }
+                                    leadingIcon = { Icon(Icons.Default.Info, contentDescription = null) }
+                                )
+                                if (currentMode == DocumentMode.EDIT || documentData?.isLargeFile == true) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(if (wordWrap) "${stringResource(R.string.doc_word_wrap)}: ON" else "${stringResource(R.string.doc_word_wrap)}: OFF")
+                                        },
+                                        onClick = {
+                                            wordWrap = !wordWrap
+                                            showOverflowMenu = false
+                                        },
+                                        leadingIcon = { Icon(Icons.Default.WrapText, contentDescription = null) }
+                                    )
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(if (showLineNumbers) "${stringResource(R.string.doc_line_numbers)}: ON" else "${stringResource(R.string.doc_line_numbers)}: OFF")
+                                        },
+                                        onClick = {
+                                            showLineNumbers = !showLineNumbers
+                                            showOverflowMenu = false
+                                        },
+                                        leadingIcon = { Icon(Icons.Default.FormatListNumbered, contentDescription = null) }
+                                    )
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(if (useMonospace) "${stringResource(R.string.doc_monospace)}: ON" else "${stringResource(R.string.doc_monospace)}: OFF")
+                                        },
+                                        onClick = {
+                                            useMonospace = !useMonospace
+                                            showOverflowMenu = false
+                                        },
+                                        leadingIcon = { Icon(Icons.Default.Code, contentDescription = null) }
+                                    )
+                                }
+                                HorizontalDivider()
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.action_share)) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onShare()
+                                    },
+                                    leadingIcon = { Icon(Icons.Default.Share, contentDescription = null) }
                                 )
                                 DropdownMenuItem(
-                                    text = {
-                                        Text(if (showLineNumbers) "${stringResource(R.string.doc_line_numbers)}: ON" else "${stringResource(R.string.doc_line_numbers)}: OFF")
-                                    },
+                                    text = { Text(stringResource(R.string.doc_open_external)) },
                                     onClick = {
-                                        showLineNumbers = !showLineNumbers
                                         showOverflowMenu = false
+                                        onOpenExternal()
                                     },
-                                    leadingIcon = { Icon(Icons.Default.FormatListNumbered, contentDescription = null) }
-                                )
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(if (useMonospace) "${stringResource(R.string.doc_monospace)}: ON" else "${stringResource(R.string.doc_monospace)}: OFF")
-                                    },
-                                    onClick = {
-                                        useMonospace = !useMonospace
-                                        showOverflowMenu = false
-                                    },
-                                    leadingIcon = { Icon(Icons.Default.Code, contentDescription = null) }
+                                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null) }
                                 )
                             }
-                            HorizontalDivider()
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.action_share)) },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    onShare()
-                                },
-                                leadingIcon = { Icon(Icons.Default.Share, contentDescription = null) }
-                            )
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.doc_open_external)) },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    onOpenExternal()
-                                },
-                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null) }
-                            )
                         }
                     }
                 }
             )
         },
         bottomBar = {
-            // Status bar
-            if (!isLoading && errorMessage == null) {
+            if (!isLoading && errorMessage == null && documentData != null) {
+                val doc = documentData!!
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
                     modifier = Modifier.fillMaxWidth()
@@ -690,14 +743,13 @@ fun DocumentScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        val lines = if (content.isEmpty()) 0 else content.count { it == '\n' } + 1
                         Text(
-                            text = "$lines lines  •  ${content.length} chars",
+                            text = "${doc.lineCount} lines  •  ${doc.content.length} chars",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = "$charsetName  •  ${lineEnding.label}",
+                            text = "${doc.charsetName}  •  ${doc.lineEnding.label}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -804,8 +856,8 @@ fun DocumentScreen(
                 }
             }
 
-            // Truncation / Large file warning banner
-            if (isTruncated) {
+            // Truncation Warning Banner
+            if (documentData?.isTruncated == true) {
                 Surface(
                     color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
                     modifier = Modifier.fillMaxWidth()
@@ -824,7 +876,7 @@ fun DocumentScreen(
                         Text(
                             text = stringResource(
                                 R.string.doc_large_file_warning,
-                                "${byteSize / (1024 * 1024)} MB",
+                                "${(documentData?.byteSize ?: 0) / (1024 * 1024)} MB",
                                 50000
                             ),
                             style = MaterialTheme.typography.labelSmall,
@@ -838,18 +890,60 @@ fun DocumentScreen(
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 when {
                     isLoading -> {
+                        // User-cancellable loading state with smooth animation
                         Column(
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(32.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center
                         ) {
-                            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-                            Spacer(modifier = Modifier.height(16.dp))
+                            Box(
+                                modifier = Modifier
+                                    .size(72.dp)
+                                    .background(
+                                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                                        shape = RoundedCornerShape(22.dp)
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(36.dp),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    strokeWidth = 3.dp
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(20.dp))
                             Text(
-                                stringResource(R.string.doc_loading),
+                                text = source.title,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = loadProgressText ?: stringResource(R.string.doc_loading),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            Spacer(modifier = Modifier.height(28.dp))
+                            OutlinedButton(
+                                onClick = { handleBack() },
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = stringResource(R.string.action_cancel),
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                            }
                         }
                     }
                     errorMessage != null -> {
@@ -871,49 +965,85 @@ fun DocumentScreen(
                                 stringResource(R.string.doc_failed_to_load, errorMessage ?: ""),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.error,
-                                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                textAlign = TextAlign.Center
                             )
-                        }
-                    }
-                    isMarkdownFile && currentMode == DocumentMode.VIEW -> {
-                        // Markdown Reader Mode
-                        val baseDir = (source as? DocumentSource.FileSource)?.file?.parentFile
-                        val viewScrollState = rememberScrollState()
-                        val activeMatchCharOffset = if (isSearching) searchMatches.getOrNull(currentMatchIndex) else null
-                        LaunchedEffect(activeMatchCharOffset) {
-                            if (activeMatchCharOffset != null && content.isNotEmpty() && viewScrollState.maxValue > 0) {
-                                val fraction = (activeMatchCharOffset.toFloat() / content.length.toFloat()).coerceIn(0f, 1f)
-                                val targetY = (fraction * viewScrollState.maxValue).toInt()
-                                viewScrollState.animateScrollTo(targetY)
+                            Spacer(modifier = Modifier.height(20.dp))
+                            OutlinedButton(onClick = { onBack() }) {
+                                Text(stringResource(R.string.action_done))
                             }
                         }
-                        Box(modifier = Modifier.fillMaxSize()) {
-                            MarkdownDocument(
-                                markdown = content,
-                                baseDir = baseDir,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .verticalScroll(viewScrollState)
-                            )
-                            VerticalFastScrollbar(
-                                scrollState = viewScrollState,
-                                modifier = Modifier.align(Alignment.CenterEnd)
+                    }
+                    documentData != null -> {
+                        val doc = documentData!!
+                        if (isMarkdownFile && currentMode == DocumentMode.VIEW) {
+                            // Virtualized Markdown Reader Mode
+                            val baseDir = (source as? DocumentSource.FileSource)?.file?.parentFile
+                            val markdownListState = rememberLazyListState()
+
+                            val activeMatchCharOffset = if (isSearching) searchMatches.getOrNull(currentMatchIndex) else null
+                            LaunchedEffect(activeMatchCharOffset) {
+                                if (activeMatchCharOffset != null && doc.lineCount > 0) {
+                                    val lineIdx = doc.findLineForOffset(activeMatchCharOffset)
+                                    val approxBlock = (lineIdx / 3).coerceAtLeast(0)
+                                    markdownListState.animateScrollToItem(approxBlock)
+                                }
+                            }
+
+                            Box(modifier = Modifier.fillMaxSize()) {
+                                MarkdownDocument(
+                                    markdown = doc.content,
+                                    baseDir = baseDir,
+                                    lazyListState = markdownListState,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                                LazyColumnFastScrollbar(
+                                    listState = markdownListState,
+                                    totalItems = doc.lineCount / 3 + 1,
+                                    modifier = Modifier.align(Alignment.CenterEnd)
+                                )
+                            }
+                        } else if (doc.isLargeFile) {
+                            // Large File Mode (≥ 50,000 chars / ~800KB+)
+                            if (currentMode == DocumentMode.VIEW) {
+                                VirtualizedTextViewer(
+                                    doc = doc,
+                                    wordWrap = wordWrap,
+                                    showLineNumbers = showLineNumbers,
+                                    useMonospace = useMonospace,
+                                    searchQuery = if (isSearching) searchQuery else "",
+                                    searchMatches = if (isSearching) searchMatches else emptyList(),
+                                    currentMatchIndex = currentMatchIndex
+                                )
+                            } else {
+                                NativeTextEditor(
+                                    initialContent = doc.content,
+                                    onTextChanged = { isDirty = true },
+                                    wordWrap = wordWrap,
+                                    useMonospace = useMonospace,
+                                    onRegisterEditor = { getter ->
+                                        getActiveEditorText = getter
+                                    }
+                                )
+                            }
+                        } else {
+                            // Small File Mode (< 50,000 chars)
+                            SmallFileTextEditorContent(
+                                content = doc.content,
+                                onContentChange = { newText ->
+                                    isDirty = true
+                                },
+                                isReadOnly = source.isReadOnly || currentMode == DocumentMode.VIEW,
+                                wordWrap = wordWrap,
+                                showLineNumbers = showLineNumbers,
+                                useMonospace = useMonospace,
+                                searchQuery = if (isSearching) searchQuery else "",
+                                searchMatches = if (isSearching) searchMatches else emptyList(),
+                                currentMatchIndex = currentMatchIndex,
+                                onRegisterEditor = { getter ->
+                                    getActiveEditorText = getter
+                                }
                             )
                         }
-                    }
-                    else -> {
-                        // Text Editor Mode
-                        TextEditorContent(
-                            content = content,
-                            onContentChange = { if (!source.isReadOnly) content = it },
-                            isReadOnly = source.isReadOnly || currentMode == DocumentMode.VIEW,
-                            wordWrap = wordWrap,
-                            showLineNumbers = showLineNumbers,
-                            useMonospace = useMonospace,
-                            searchQuery = if (isSearching) searchQuery else "",
-                            searchMatches = if (isSearching) searchMatches else emptyList(),
-                            currentMatchIndex = currentMatchIndex
-                        )
                     }
                 }
             }
@@ -921,10 +1051,334 @@ fun DocumentScreen(
     }
 }
 
-/**
- * Interactive vertical scroll thumb shown on the right side of long documents.
- * Allows quick position awareness, tap-to-scroll, and vertical drag-to-scroll.
- */
+// ═══════════════════════════════════════════════════════════════════════
+// 1. VIRTUALIZED TEXT VIEWER
+//    Uses LazyColumn with pre-computed line offsets (IntArray).
+//    Zero full-string splitting, zero GC pressure, 60fps scrolling.
+// ═══════════════════════════════════════════════════════════════════════
+
+@Composable
+private fun VirtualizedTextViewer(
+    doc: DocumentData,
+    wordWrap: Boolean,
+    showLineNumbers: Boolean,
+    useMonospace: Boolean,
+    searchQuery: String,
+    searchMatches: List<Int>,
+    currentMatchIndex: Int
+) {
+    val listState = rememberLazyListState()
+    val horizontalScrollState = rememberScrollState()
+
+    val fontFamily = if (useMonospace) FontFamily.Monospace else FontFamily.Default
+    val textColor = MaterialTheme.colorScheme.onSurface
+    val lineNumColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+    val gutterBg = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.5f)
+    val gutterDivider = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+
+    // Calculate fixed gutter width in O(1) based on maxLineDigits
+    val gutterWidth = (doc.maxLineDigits * 8 + 18).dp
+
+    // Scroll to active match line
+    val activeMatchOffset = searchMatches.getOrNull(currentMatchIndex)
+    LaunchedEffect(activeMatchOffset) {
+        if (activeMatchOffset != null && doc.lineCount > 0) {
+            val targetLine = doc.findLineForOffset(activeMatchOffset)
+            val scrollIndex = (targetLine - 5).coerceAtLeast(0)
+            listState.animateScrollToItem(scrollIndex)
+        }
+    }
+
+    val highlightColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f)
+    val activeHighlightColor = MaterialTheme.colorScheme.primary
+    val onHighlightTextColor = MaterialTheme.colorScheme.onTertiaryContainer
+    val onActiveHighlightTextColor = MaterialTheme.colorScheme.onPrimary
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.surface)
+                .then(if (!wordWrap) Modifier.horizontalScroll(horizontalScrollState) else Modifier)
+        ) {
+            items(
+                count = doc.lineCount,
+                key = { it }
+            ) { index ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    // Line number gutter (fixed width, zero intrinsic measurements)
+                    if (showLineNumbers) {
+                        Box(
+                            modifier = Modifier
+                                .width(gutterWidth)
+                                .background(gutterBg)
+                                .padding(horizontal = 8.dp),
+                            contentAlignment = Alignment.CenterEnd
+                        ) {
+                            Text(
+                                text = "${index + 1}",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                lineHeight = 22.sp,
+                                textAlign = TextAlign.End,
+                                color = lineNumColor,
+                                maxLines = 1
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(22.dp)
+                                .background(gutterDivider)
+                        )
+                    }
+
+                    // Line content — extracted on-demand for visible rows only
+                    val line = doc.getLine(index)
+                    val lineStart = doc.lineStarts[index]
+                    val lineEnd = if (index + 1 < doc.lineCount) doc.lineStarts[index + 1] else doc.content.length
+
+                    val hasMatchOnThisLine = searchQuery.isNotBlank() && searchMatches.any { it in lineStart until lineEnd }
+
+                    if (hasMatchOnThisLine) {
+                        val annotated = remember(line, activeMatchOffset, searchQuery) {
+                            buildAnnotatedString {
+                                append(line)
+                                val qLen = searchQuery.length
+                                var searchIdx = 0
+                                while (searchIdx < line.length) {
+                                    val found = line.indexOf(searchQuery, searchIdx, ignoreCase = true)
+                                    if (found == -1) break
+                                    val globalCharOffset = lineStart + found
+                                    val isActive = activeMatchOffset != null && globalCharOffset == activeMatchOffset
+                                    addStyle(
+                                        SpanStyle(
+                                            background = if (isActive) activeHighlightColor else highlightColor,
+                                            color = if (isActive) onActiveHighlightTextColor else onHighlightTextColor,
+                                            fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium
+                                        ),
+                                        found,
+                                        (found + qLen).coerceAtMost(line.length)
+                                    )
+                                    searchIdx = found + qLen.coerceAtLeast(1)
+                                }
+                            }
+                        }
+                        Text(
+                            text = annotated,
+                            fontFamily = fontFamily,
+                            fontSize = 13.5.sp,
+                            lineHeight = 22.sp,
+                            color = textColor,
+                            softWrap = wordWrap,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(horizontal = 12.dp)
+                        )
+                    } else {
+                        Text(
+                            text = line,
+                            fontFamily = fontFamily,
+                            fontSize = 13.5.sp,
+                            lineHeight = 22.sp,
+                            color = textColor,
+                            softWrap = wordWrap,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(horizontal = 12.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Fast Scrollbar
+        LazyColumnFastScrollbar(
+            listState = listState,
+            totalItems = doc.lineCount,
+            modifier = Modifier.align(Alignment.CenterEnd)
+        )
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// 2. NATIVE EditText EDITOR (for editing large files)
+//    Decoupled keystroke updating prevents continuous recompositions
+//    and string allocations during typing. 60fps typing speed.
+// ═══════════════════════════════════════════════════════════════════════
+
+@Composable
+private fun NativeTextEditor(
+    initialContent: String,
+    onTextChanged: () -> Unit,
+    wordWrap: Boolean,
+    useMonospace: Boolean,
+    onRegisterEditor: (() -> String) -> Unit
+) {
+    val context = LocalContext.current
+    val surfaceColor = MaterialTheme.colorScheme.surface
+    val textColor = MaterialTheme.colorScheme.onSurface
+    val cursorColor = MaterialTheme.colorScheme.primary
+
+    AndroidView(
+        factory = { ctx ->
+            EditText(ctx).apply {
+                setText(initialContent)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                setLineSpacing(0f, 1.35f)
+                typeface = if (useMonospace) Typeface.MONOSPACE else Typeface.DEFAULT
+                setTextColor(textColor.toArgb())
+                setBackgroundColor(surfaceColor.toArgb())
+                highlightColor = cursorColor.copy(alpha = 0.3f).toArgb()
+                setPadding(
+                    dpToPx(ctx, 12f), dpToPx(ctx, 12f),
+                    dpToPx(ctx, 12f), dpToPx(ctx, 160f)
+                )
+                isFocusable = true
+                isFocusableInTouchMode = true
+                gravity = android.view.Gravity.TOP or android.view.Gravity.START
+                inputType = EditorInfo.TYPE_CLASS_TEXT or
+                        EditorInfo.TYPE_TEXT_FLAG_MULTI_LINE or
+                        EditorInfo.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                isSingleLine = false
+                setHorizontallyScrolling(!wordWrap)
+                if (!wordWrap) {
+                    isHorizontalScrollBarEnabled = true
+                }
+                isVerticalScrollBarEnabled = true
+
+                var hasNotifiedFirstChange = false
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                    override fun afterTextChanged(s: Editable?) {
+                        if (!hasNotifiedFirstChange) {
+                            hasNotifiedFirstChange = true
+                            onTextChanged()
+                        }
+                    }
+                })
+
+                onRegisterEditor { text.toString() }
+            }
+        },
+        update = { editText ->
+            editText.typeface = if (useMonospace) Typeface.MONOSPACE else Typeface.DEFAULT
+            editText.setHorizontallyScrolling(!wordWrap)
+        },
+        modifier = Modifier.fillMaxSize()
+    )
+}
+
+private fun dpToPx(context: Context, dp: Float): Int {
+    return TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP, dp,
+        context.resources.displayMetrics
+    ).toInt()
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// 3. FAST SCROLLBAR FOR LazyColumn
+// ═══════════════════════════════════════════════════════════════════════
+
+@Composable
+private fun LazyColumnFastScrollbar(
+    listState: LazyListState,
+    totalItems: Int,
+    modifier: Modifier = Modifier
+) {
+    if (totalItems <= 0) return
+
+    val density = LocalDensity.current
+    val coroutineScope = rememberCoroutineScope()
+    var trackHeightPx by remember { mutableStateOf(0f) }
+    var isDragging by remember { mutableStateOf(false) }
+
+    val isScrolling = listState.isScrollInProgress || isDragging
+    val alpha by animateFloatAsState(
+        targetValue = if (isScrolling) 0.85f else 0.35f,
+        animationSpec = tween(durationMillis = 200),
+        label = "scrollbarAlpha"
+    )
+    val thumbWidth by animateDpAsState(
+        targetValue = if (isDragging) 7.dp else 4.dp,
+        animationSpec = tween(durationMillis = 150),
+        label = "thumbWidth"
+    )
+
+    Box(
+        modifier = modifier
+            .fillMaxHeight()
+            .width(28.dp)
+            .onGloballyPositioned { coordinates ->
+                trackHeightPx = coordinates.size.height.toFloat()
+            }
+            .pointerInput(listState, trackHeightPx, totalItems) {
+                detectTapGestures { offset ->
+                    if (trackHeightPx > 0f && totalItems > 0) {
+                        val fraction = (offset.y / trackHeightPx).coerceIn(0f, 1f)
+                        val targetIndex = (fraction * totalItems).toInt().coerceIn(0, totalItems - 1)
+                        coroutineScope.launch {
+                            listState.scrollToItem(targetIndex)
+                        }
+                    }
+                }
+            }
+            .pointerInput(listState, trackHeightPx, totalItems) {
+                detectVerticalDragGestures(
+                    onDragStart = { isDragging = true },
+                    onDragEnd = { isDragging = false },
+                    onDragCancel = { isDragging = false },
+                    onVerticalDrag = { change, dragAmount ->
+                        change.consume()
+                        if (trackHeightPx > 0f && totalItems > 0) {
+                            val fraction = dragAmount / trackHeightPx
+                            val indexDelta = (fraction * totalItems).toInt()
+                            val firstVisible = listState.firstVisibleItemIndex
+                            val targetIndex = (firstVisible + indexDelta).coerceIn(0, totalItems - 1)
+                            coroutineScope.launch {
+                                listState.scrollToItem(targetIndex)
+                            }
+                        }
+                    }
+                )
+            }
+    ) {
+        if (trackHeightPx > 0f && totalItems > 0) {
+            val firstVisibleFraction = listState.firstVisibleItemIndex.toFloat() / totalItems
+            val visibleFraction = (listState.layoutInfo.visibleItemsInfo.size.toFloat() / totalItems).coerceIn(0.02f, 1f)
+
+            val minThumbHeightPx = with(density) { 36.dp.toPx() }
+            val thumbHeightPx = (trackHeightPx * visibleFraction).coerceIn(minThumbHeightPx, trackHeightPx)
+            val maxThumbOffset = (trackHeightPx - thumbHeightPx).coerceAtLeast(0f)
+            val currentOffsetPx = firstVisibleFraction * maxThumbOffset
+            val thumbHeightDp = with(density) { thumbHeightPx.toDp() }
+
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(end = 3.dp)
+                    .offset { IntOffset(0, currentOffsetPx.roundToInt()) }
+                    .width(thumbWidth)
+                    .height(thumbHeightDp)
+                    .clip(CircleShape)
+                    .background(
+                        (if (isDragging) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                            .copy(alpha = alpha)
+                    )
+            )
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// 4. VERTICAL FAST SCROLLBAR FOR SCROLL STATE
+// ═══════════════════════════════════════════════════════════════════════
+
 @Composable
 fun VerticalFastScrollbar(
     scrollState: ScrollState,
@@ -1019,10 +1473,10 @@ fun VerticalFastScrollbar(
     }
 }
 
-/**
- * VisualTransformation that highlights all search occurrences in the text,
- * with a distinct emphasis on the actively selected match index.
- */
+// ═══════════════════════════════════════════════════════════════════════
+// 5. SMALL-FILE COMPOSE TEXT EDITOR (< 50,000 chars)
+// ═══════════════════════════════════════════════════════════════════════
+
 class SearchHighlightTransformation(
     private val searchQuery: String,
     private val activeMatchCharOffset: Int?,
@@ -1063,7 +1517,7 @@ class SearchHighlightTransformation(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun TextEditorContent(
+private fun SmallFileTextEditorContent(
     content: String,
     onContentChange: (String) -> Unit,
     isReadOnly: Boolean,
@@ -1072,7 +1526,8 @@ private fun TextEditorContent(
     useMonospace: Boolean,
     searchQuery: String = "",
     searchMatches: List<Int> = emptyList(),
-    currentMatchIndex: Int = 0
+    currentMatchIndex: Int = 0,
+    onRegisterEditor: (() -> String) -> Unit
 ) {
     val verticalScrollState = rememberScrollState()
     val horizontalScrollState = rememberScrollState()
@@ -1090,11 +1545,14 @@ private fun TextEditorContent(
         )
     }
 
-    // Keep textFieldValue in sync if external content changes
     LaunchedEffect(content) {
         if (textFieldValue.text != content) {
             textFieldValue = textFieldValue.copy(text = content)
         }
+    }
+
+    LaunchedEffect(textFieldValue.text) {
+        onRegisterEditor { textFieldValue.text }
     }
 
     val lines = remember(textFieldValue.text) { textFieldValue.text.split('\n') }
@@ -1114,7 +1572,6 @@ private fun TextEditorContent(
         searchMatches.getOrNull(currentMatchIndex)
     }
 
-    // Visual transformation for search highlighting
     val highlightColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f)
     val activeHighlightColor = MaterialTheme.colorScheme.primary
     val onHighlightTextColor = MaterialTheme.colorScheme.onTertiaryContainer
@@ -1142,7 +1599,6 @@ private fun TextEditorContent(
         }
     }
 
-    // Auto-scroll to active search match
     LaunchedEffect(activeMatchCharOffset, textLayoutResult) {
         if (activeMatchCharOffset != null) {
             val layout = textLayoutResult
@@ -1176,9 +1632,6 @@ private fun TextEditorContent(
         }
     }
 
-    // BringIntoViewResponder: Intercepts and handles cursor/focus visibility requests.
-    // By returning a rect at current scroll offset from calculateRectForParent, we completely
-    // prevent Compose's verticalScroll from making unexpected whole-document jumps to line 0 on focus gain.
     val bringIntoViewResponder = remember(verticalScrollState) {
         object : BringIntoViewResponder {
             override fun calculateRectForParent(localRect: Rect): Rect {
@@ -1195,14 +1648,12 @@ private fun TextEditorContent(
                 }
                 if (viewportHeight <= 0f) return
 
-                // Suppress whole-component bring-into-view requests (triggered on FocusModifier gain)
                 if (rect.height > viewportHeight * 0.5f) {
                     return
                 }
 
                 val paddingTopPx = with(density) { 12.dp.toPx() }
 
-                // Suppress line-0 bring-into-view requests triggered on initial focus gain when scrolled down
                 if (rect.top <= paddingTopPx && verticalScrollState.value > 40) {
                     return
                 }
@@ -1233,26 +1684,30 @@ private fun TextEditorContent(
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.surface)
         ) {
-            // Line numbers column
             if (showLineNumbers) {
-                Column(
+                val lineNumbersText = remember(lineCount) {
+                    val sb = StringBuilder(lineCount * 4)
+                    for (i in 1..lineCount) {
+                        sb.append(i).append('\n')
+                    }
+                    sb.toString()
+                }
+                Box(
                     modifier = Modifier
                         .verticalScroll(verticalScrollState)
                         .background(MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.5f))
                         .padding(horizontal = 8.dp, vertical = 12.dp),
-                    horizontalAlignment = Alignment.End
+                    contentAlignment = Alignment.TopEnd
                 ) {
-                    for (i in 1..lineCount) {
-                        Text(
-                            text = i.toString(),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                            lineHeight = 22.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
-                        )
-                    }
+                    Text(
+                        text = lineNumbersText,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 22.sp,
+                        textAlign = TextAlign.End,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                    )
                 }
-                // Thin gutter divider
                 Box(
                     modifier = Modifier
                         .width(1.dp)
@@ -1261,7 +1716,6 @@ private fun TextEditorContent(
                 )
             }
 
-            // Editable text area
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -1333,7 +1787,6 @@ private fun TextEditorContent(
                             .bringIntoViewResponder(bringIntoViewResponder)
                     )
 
-                    // Blank space tap target below text to place cursor at the end
                     if (!isReadOnly) {
                         Spacer(
                             modifier = Modifier
@@ -1354,7 +1807,6 @@ private fun TextEditorContent(
             }
         }
 
-        // Fast scrollbar on right side
         VerticalFastScrollbar(
             scrollState = verticalScrollState,
             modifier = Modifier.align(Alignment.CenterEnd)

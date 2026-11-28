@@ -197,8 +197,17 @@ fun FtpServerScreen(
 
                         Switch(
                             checked = isRunning,
-                            onCheckedChange = {
-                                FtpServerService.toggle(context)
+                            onCheckedChange = { shouldStart ->
+                                if (shouldStart) {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                        androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                                    ) {
+                                        viewModel.notificationRationaleRequested = true
+                                    }
+                                    FtpServerService.start(context)
+                                } else {
+                                    FtpServerService.stop(context)
+                                }
                             },
                             enabled = !isBusy
                         )

@@ -33,6 +33,10 @@ class FtpServerService : Service() {
     private lateinit var settings: SettingsManager
 
     private var ftpServer: FtpServer? = null
+    @Volatile
+    private var stopRequested = false
+    @Volatile
+    private var activeStopThread: Thread? = null
 
     private val connectivityReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -50,11 +54,23 @@ class FtpServerService : Service() {
 
         @Suppress("DEPRECATION")
         registerReceiver(connectivityReceiver, IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION))
-
-        executeStart()
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            executeStop()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        executeStart()
+        return START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        executeStop()
+        stopSelf()
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -69,6 +85,7 @@ class FtpServerService : Service() {
     }
 
     private fun executeStart() {
+        stopRequested = false
         if (_state.value == FtpServerState.STARTING || _state.value == FtpServerState.RUNNING) {
             return
         }
@@ -76,7 +93,23 @@ class FtpServerService : Service() {
         wakeWifiLock.isAcquired = true
         notification.startForeground()
 
+        val pendingStop = activeStopThread
         thread(name = "FtpServer-Start", isDaemon = true) {
+            try {
+                // Wait for any in-flight stop to release the port before binding again
+                pendingStop?.join(3000L)
+            } catch (_: InterruptedException) {
+            }
+            if (stopRequested) {
+                mainHandler.post {
+                    _state.value = FtpServerState.STOPPED
+                    wakeWifiLock.isAcquired = false
+                    notification.stopForeground()
+                    stopSelf()
+                }
+                return@thread
+            }
+
             try {
                 val username = if (settings.ftpServerAnonymousLogin) {
                     USERNAME_ANONYMOUS
@@ -97,13 +130,32 @@ class FtpServerService : Service() {
                     password = password,
                     port = port,
                     homeDirectory = homeDir,
-                    writable = writable
+                    writable = writable,
+                    anonymousLogin = settings.ftpServerAnonymousLogin
                 )
                 server.start()
+                if (stopRequested) {
+                    try {
+                        server.stop()
+                    } catch (_: Exception) {
+                    }
+                    mainHandler.post {
+                        _state.value = FtpServerState.STOPPED
+                        wakeWifiLock.isAcquired = false
+                        notification.stopForeground()
+                        stopSelf()
+                    }
+                    return@thread
+                }
                 ftpServer = server
                 mainHandler.post {
-                    _state.value = FtpServerState.RUNNING
-                    notification.updateNotification()
+                    if (stopRequested) {
+                        executeStop()
+                        stopSelf()
+                    } else {
+                        _state.value = FtpServerState.RUNNING
+                        notification.updateNotification()
+                    }
                 }
             } catch (e: Exception) {
                 e.printStackTrace()
@@ -119,6 +171,7 @@ class FtpServerService : Service() {
     }
 
     private fun executeStop() {
+        stopRequested = true
         _state.value = FtpServerState.STOPPING
         wakeWifiLock.isAcquired = false
         try {
@@ -131,25 +184,34 @@ class FtpServerService : Service() {
         ftpServer = null
 
         if (server == null) {
-            _state.value = FtpServerState.STOPPED
+            // If a start thread is still unwinding, it will transition state to STOPPED.
+            // Otherwise, mark STOPPED immediately.
+            if (activeStopThread == null) {
+                _state.value = FtpServerState.STOPPED
+            }
             return
         }
 
-        thread(name = "FtpServer-Stop", isDaemon = true) {
+        val stopThread = thread(name = "FtpServer-Stop", isDaemon = true) {
             try {
                 server.stop()
             } catch (e: Exception) {
                 e.printStackTrace()
             } finally {
+                activeStopThread = null
                 mainHandler.post {
-                    _state.value = FtpServerState.STOPPED
+                    if (stopRequested) {
+                        _state.value = FtpServerState.STOPPED
+                    }
                 }
             }
         }
+        activeStopThread = stopThread
     }
 
     companion object {
         const val USERNAME_ANONYMOUS = "anonymous"
+        const val ACTION_STOP = "dev.narayan.rose.ftpserver.ACTION_STOP"
 
         private val _state = MutableStateFlow(FtpServerState.STOPPED)
         val state: StateFlow<FtpServerState> = _state.asStateFlow()
@@ -165,7 +227,10 @@ class FtpServerService : Service() {
         fun stop(context: Context) {
             _state.value = FtpServerState.STOPPING
             val intent = Intent(context, FtpServerService::class.java)
-            context.stopService(intent)
+            val stopped = context.stopService(intent)
+            if (!stopped) {
+                _state.value = FtpServerState.STOPPED
+            }
         }
 
         fun toggle(context: Context) {

@@ -149,10 +149,31 @@ class FileJobService : Service() {
         createNotificationChannels()
     }
 
+    private fun createFallbackNotification(): Notification {
+        return NotificationCompat.Builder(this, SILENT_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setContentTitle("File operation")
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setSilent(true)
+            .build()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val action = intent?.action ?: return START_NOT_STICKY
-        val sources = intent.getStringArrayListExtra(EXTRA_SOURCES) ?: return START_NOT_STICKY
-        val displayNames = intent.getStringArrayListExtra(EXTRA_DISPLAY_NAMES) ?: return START_NOT_STICKY
+        fun stopEarly(): Int {
+            val fallbackNotif = createFallbackNotification()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID_BASE, fallbackNotif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIFICATION_ID_BASE, fallbackNotif)
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+
+        val action = intent?.action ?: return stopEarly()
+        val sources = intent.getStringArrayListExtra(EXTRA_SOURCES) ?: return stopEarly()
+        val displayNames = intent.getStringArrayListExtra(EXTRA_DISPLAY_NAMES) ?: return stopEarly()
 
         val sourcePaths = sources.indices.map { i ->
             val path = sources[i]
@@ -162,11 +183,11 @@ class FileJobService : Service() {
 
         val jobType = when (action) {
             ACTION_START_COPY -> {
-                val targetDir = intent.getStringExtra(EXTRA_TARGET_DIR) ?: return START_NOT_STICKY
+                val targetDir = intent.getStringExtra(EXTRA_TARGET_DIR) ?: return stopEarly()
                 FileJobType.Copy(sourcePaths, java.io.File(targetDir).toPath())
             }
             ACTION_START_MOVE -> {
-                val targetDir = intent.getStringExtra(EXTRA_TARGET_DIR) ?: return START_NOT_STICKY
+                val targetDir = intent.getStringExtra(EXTRA_TARGET_DIR) ?: return stopEarly()
                 FileJobType.Move(sourcePaths, java.io.File(targetDir).toPath())
             }
             ACTION_START_DELETE -> {
@@ -179,21 +200,21 @@ class FileJobService : Service() {
                 FileJobType.Restore(sourcePaths)
             }
             ACTION_START_DOWNLOAD -> {
-                val targetFile = intent.getStringExtra(EXTRA_TARGET_FILE) ?: return START_NOT_STICKY
+                val targetFile = intent.getStringExtra(EXTRA_TARGET_FILE) ?: return stopEarly()
                 FileJobType.Download(sourcePaths[0], java.io.File(targetFile).toPath())
             }
             ACTION_START_EXTRACT -> {
-                val targetDir = intent.getStringExtra(EXTRA_TARGET_DIR) ?: return START_NOT_STICKY
+                val targetDir = intent.getStringExtra(EXTRA_TARGET_DIR) ?: return stopEarly()
                 val entries = intent.getStringArrayListExtra(EXTRA_ENTRIES)
                 val passphrase = intent.getStringExtra(EXTRA_PASSPHRASE)
                 FileJobType.Extract(java.io.File(sourcePaths[0].path).toPath(), java.io.File(targetDir).toPath(), entries, passphrase)
             }
             ACTION_START_COMPRESS -> {
-                val targetFile = intent.getStringExtra(EXTRA_TARGET_FILE) ?: return START_NOT_STICKY
+                val targetFile = intent.getStringExtra(EXTRA_TARGET_FILE) ?: return stopEarly()
                 val passphrase = intent.getStringExtra(EXTRA_PASSPHRASE)
                 FileJobType.Compress(sourcePaths, java.io.File(targetFile).toPath(), passphrase)
             }
-            else -> return START_NOT_STICKY
+            else -> return stopEarly()
         }
 
         val job = FileJob(

@@ -158,11 +158,27 @@ class RestrictedFileProvider : ContentProvider() {
         fun getPathFromUri(uri: Uri): String? {
             val segments = uri.pathSegments
             if (segments.size < 2 || segments[0] != "file") return null
-            return try {
+            val decoded = try {
                 decodePath(segments[1])
             } catch (e: Exception) {
-                null
+                return null
             }
+            // Security: validate the decoded path stays within allowed storage roots.
+            // Without this check a crafted URI could request any path Shizuku can
+            // read, including other apps' private data or system files.
+            val canonical = try {
+                java.io.File(decoded).canonicalPath
+            } catch (_: Exception) {
+                return null
+            }
+            val allowedRoots = listOf(
+                "/storage/",
+                "/sdcard/",
+                "/mnt/sdcard/",
+                "/mnt/media_rw/"
+            )
+            if (allowedRoots.none { canonical.startsWith(it) }) return null
+            return decoded
         }
     }
 }

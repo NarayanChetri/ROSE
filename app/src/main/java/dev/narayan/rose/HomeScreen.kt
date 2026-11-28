@@ -2,10 +2,13 @@ package dev.narayan.rose
 
 import android.app.Application
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.animation.*
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -229,14 +232,16 @@ fun HomeScreen(
         }
     }
 
-    // Silent refresh for categories, storage, and recent files while on landing page
-    LaunchedEffect(Unit) {
-        while (true) {
-            kotlinx.coroutines.delay(10000) // Every 10 seconds
-            if (!isSearching) {
-                viewModel.loadRecentFiles()
-                viewModel.loadCategoryCounts(force = true)
-                viewModel.loadStorageInfo()
+    // Silent refresh for categories, storage, and recent files while on landing page (only while resumed)
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+            while (true) {
+                kotlinx.coroutines.delay(10000) // Every 10 seconds while active
+                if (!isSearching) {
+                    viewModel.loadRecentFiles()
+                    viewModel.loadCategoryCounts(force = true)
+                    viewModel.loadStorageInfo()
+                }
             }
         }
     }
@@ -544,6 +549,7 @@ fun HomeScreen(
                                 android.widget.Toast.makeText(context, context.getString(R.string.toast_archive_ready_extract), android.widget.Toast.LENGTH_SHORT).show()
                             },
                             onOpenArchive = { onOpenPath(item.file.absolutePath, null) },
+                            onOpenWith = { onOpenWithClick(item) },
                             viewModel = viewModel,
                             onShare = { onShareClick(item) },
                             onDelete = { fileForDelete = item },
@@ -560,6 +566,89 @@ fun HomeScreen(
                     }
                 }
             } else {
+                val hasStorageAccess = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    Environment.isExternalStorageManager()
+                } else {
+                    androidx.core.content.ContextCompat.checkSelfPermission(
+                        context,
+                        android.Manifest.permission.READ_EXTERNAL_STORAGE
+                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                }
+
+                if (!hasStorageAccess) {
+                    item(key = "permission_recovery_banner") {
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 12.dp),
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f)
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(16.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Default.Warning,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(32.dp)
+                                )
+                                Spacer(modifier = Modifier.width(16.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Storage Permission Required",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = "ROSE needs All Files Access to browse and manage your storage.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f)
+                                    )
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    Button(
+                                        onClick = {
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                                try {
+                                                    val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                                                        data = Uri.parse("package:${context.packageName}")
+                                                    }
+                                                    context.startActivity(intent)
+                                                } catch (e: Exception) {
+                                                    val intent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                                                    context.startActivity(intent)
+                                                }
+                                            } else {
+                                                val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                                    data = Uri.parse("package:${context.packageName}")
+                                                }
+                                                context.startActivity(intent)
+                                            }
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.error
+                                        ),
+                                        shape = RoundedCornerShape(8.dp),
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                                    ) {
+                                        Text(
+                                            "Grant Permission",
+                                            color = MaterialTheme.colorScheme.onError,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 item(key = "storage_capsule") {
                     Spacer(modifier = Modifier.height(16.dp))
                     AnimatedVisibility(
@@ -580,6 +669,7 @@ fun HomeScreen(
                         visible = visible,
                         enter = fadeIn(tween(300, delayMillis = 50)) + slideInVertically(tween(300, delayMillis = 50)) { it / 12 }
                     ) {
+                        var lastCategoryClickTime by remember { mutableLongStateOf(0L) }
                         CategoryGrid(
                             counts = viewModel.categoryCounts,
                             favouriteCount = viewModel.favouriteFiles.size,
@@ -588,9 +678,10 @@ fun HomeScreen(
                             onAnimationFinished = { viewModel.hasRunCategoryCountAnimation = true },
                             onCategoryClick = { category ->
                                 val now = System.currentTimeMillis()
-                                if (now - viewModel.lastNavigationTimestamp < 200L || animatedVisibilityScope.transition.isRunning) {
+                                if (now - lastCategoryClickTime < 150L) {
                                     return@CategoryGrid
                                 }
+                                lastCategoryClickTime = now
                                 viewModel.lastNavigationTimestamp = now
                                 viewModel.hasRunCategoryCountAnimation = true
                                 if (category.isFavourites) {
@@ -708,142 +799,17 @@ fun HomeScreen(
     }
 
     fileForDelete?.let { item ->
-        var permanently by remember { mutableStateOf(!viewModel.useRecycleBin) }
-        AlertDialog(
-            onDismissRequest = { fileForDelete = null },
-            icon = {
-                Box(
-                    modifier = Modifier
-                        .size(54.dp)
-                        .background(
-                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.8f),
-                            shape = RoundedCornerShape(18.dp)
-                        ),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = if (permanently) Icons.Default.DeleteForever else Icons.Default.Delete,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.size(28.dp)
-                    )
-                }
+        val isOnRemovable = viewModel.isRemovableStorage(item.file.absolutePath)
+        val isCloud = viewModel.isCloudStorage(item.file.absolutePath) || SafManager.isCloudUri(item.file.absolutePath)
+        DeleteConfirmationDialog(
+            useRecycleBin = viewModel.useRecycleBin && !isCloud,
+            pending = PendingDelete.Single(item),
+            onDismiss = { fileForDelete = null },
+            onConfirm = { permanently ->
+                viewModel.deleteFile(item, permanently || isCloud)
+                fileForDelete = null
             },
-            title = {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    val titleText = if (item.name.length <= 26) {
-                        stringResource(R.string.delete_single_confirm, item.name)
-                    } else if (item.isDirectory) {
-                        stringResource(R.string.delete_folder_title)
-                    } else {
-                        stringResource(R.string.delete_file_title)
-                    }
-                    Text(
-                        text = titleText,
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            },
-            text = {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    if (item.name.length > 26) {
-                        Text(
-                            text = item.name,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(bottom = 6.dp)
-                        )
-                    }
-                    val statusText = if (viewModel.useRecycleBin && !permanently) {
-                        stringResource(R.string.delete_moved_to_bin_short)
-                    } else {
-                        stringResource(R.string.delete_cannot_be_undone_short)
-                    }
-                    Text(
-                        text = statusText,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                    )
-                    if (viewModel.useRecycleBin) {
-                        Spacer(modifier = Modifier.height(16.dp))
-                        Surface(
-                            onClick = { permanently = !permanently },
-                            shape = RoundedCornerShape(12.dp),
-                            color = if (permanently) MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.3f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 8.dp)
-                            ) {
-                                Checkbox(
-                                    checked = permanently,
-                                    onCheckedChange = { permanently = it },
-                                    colors = CheckboxDefaults.colors(
-                                        checkedColor = MaterialTheme.colorScheme.error,
-                                        checkmarkColor = MaterialTheme.colorScheme.onError
-                                    )
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    stringResource(R.string.delete_permanently),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = if (permanently) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = if (permanently) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        viewModel.deleteFile(item, permanently)
-                        fileForDelete = null
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                    shape = RoundedCornerShape(14.dp),
-                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
-                ) {
-                    Icon(
-                        imageVector = if (permanently) Icons.Default.DeleteForever else Icons.Default.Delete,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        stringResource(R.string.action_delete),
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = { fileForDelete = null },
-                    shape = RoundedCornerShape(14.dp)
-                ) {
-                    Text(stringResource(R.string.action_cancel))
-                }
-            },
-            shape = RoundedCornerShape(28.dp),
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+            isOnRemovableStorage = isOnRemovable || isCloud
         )
     }
 }
@@ -861,6 +827,7 @@ private fun SearchResultItem(
     onDelete: () -> Unit,
     onRename: () -> Unit,
     onProperties: () -> Unit,
+    onOpenWith: (() -> Unit)? = null,
     onExtract: () -> Unit = {},
     onOpenArchive: () -> Unit = {}
 ) {
@@ -908,8 +875,10 @@ private fun SearchResultItem(
                     onShare = onShare,
                     onProperties = onProperties,
                     onRenameRequest = onRename,
+                    onOpenWith = onOpenWith,
                     onOpenLocation = onOpenLocation,
-                    onExtract = if (item.fileType == FileType.ZIP) { onExtract } else null,
+                    onExtract = if (item.fileType == FileType.ZIP || item.fileType == FileType.APK) { onExtract } else null,
+                    onOpenArchive = onOpenArchive,
                     offset = androidx.compose.ui.unit.DpOffset(x = (-8).dp, y = 0.dp)
                 )
             }
@@ -1349,7 +1318,6 @@ private fun CategoryCard(
     // would blank the screen here since this grid is a regular Column/Row).
     val density = LocalDensity.current
     val animatedProgress = remember { Animatable(if (hasRunCountAnimation) 1f else 0f) }
-    var lastCardClickTime by remember { mutableLongStateOf(0L) }
     LaunchedEffect(Unit) {
         if (!hasRunCountAnimation) {
             kotlinx.coroutines.delay((index * 25).toLong())
@@ -1358,13 +1326,7 @@ private fun CategoryCard(
     }
 
     Card(
-        onClick = {
-            val now = System.currentTimeMillis()
-            if (now - lastCardClickTime > 500L) {
-                lastCardClickTime = now
-                onClick()
-            }
-        },
+        onClick = onClick,
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         modifier = modifier
@@ -1582,7 +1544,8 @@ private fun RecentFilesSection(
                                     onRenameRequest = { onRenameClick(item) },
                                     onOpenWith = { onOpenWithClick(item) },
                                     onOpenLocation = { onOpenPath(item.file.parent ?: item.file.absolutePath, item) },
-                                    onExtract = if (item.fileType == FileType.ZIP) { { onExtractClick(item) } } else null,
+                                    onExtract = if (item.fileType == FileType.ZIP || item.fileType == FileType.APK) { { onExtractClick(item) } } else null,
+                                    onOpenArchive = { onOpenPath(item.file.absolutePath, null) },
                                     offset = androidx.compose.ui.unit.DpOffset(x = (-8).dp, y = 0.dp)
                                 )
                             }

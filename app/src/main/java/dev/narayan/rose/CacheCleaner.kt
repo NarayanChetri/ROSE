@@ -128,15 +128,13 @@ object CacheCleaner {
         runCatching {
             val root = File(context.cacheDir, "view_archives")
             if (root.exists() && root.isDirectory) {
+                val now = System.currentTimeMillis()
                 root.listFiles()?.forEach { sessionDir ->
                     if (sessionDir.isDirectory) {
-                        if (excludePath == null) {
-                            // If excludePath is null, do NOT delete sessions created in the last 15 minutes
-                            val age = System.currentTimeMillis() - sessionDir.lastModified()
-                            if (age > 15 * 60 * 1000L) {
-                                runCatching { sessionDir.deleteRecursively() }
-                            }
-                        } else if (!excludePath.startsWith(sessionDir.absolutePath)) {
+                        val isExcluded = excludePath != null && excludePath.startsWith(sessionDir.absolutePath)
+                        val age = now - sessionDir.lastModified()
+                        // Never delete active session or sessions created within the last 15 minutes
+                        if (!isExcluded && age > 15 * 60 * 1000L) {
                             runCatching { sessionDir.deleteRecursively() }
                         }
                     }
@@ -160,7 +158,7 @@ object CacheCleaner {
                 name.startsWith("temp_extract") -> true
                 name.startsWith("thumb_") -> true
                 name.startsWith("rose_meta_tmp_") -> true
-                name.endsWith(".tmp") -> true
+                (name.startsWith("rose_") || name.startsWith("temp_")) && name.endsWith(".tmp") -> true
                 name == "rose-update.apk" -> true
                 else -> false
             }

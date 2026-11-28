@@ -6,6 +6,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.ClickableText
@@ -207,6 +211,7 @@ fun MarkdownDocument(
     markdown: String,
     modifier: Modifier = Modifier,
     baseDir: File? = null,
+    lazyListState: LazyListState = rememberLazyListState(),
     onLinkClick: ((String) -> Unit)? = null
 ) {
     if (markdown.isBlank()) {
@@ -227,7 +232,6 @@ fun MarkdownDocument(
 
     val parsedDocument = remember(markdown) {
         try {
-            MarkdownParserFactory.parser.parse(markdown)
             val cleanMarkdown = MarkdownSanitizer.sanitize(markdown)
             MarkdownParserFactory.parser.parse(cleanMarkdown)
         } catch (e: Exception) {
@@ -246,20 +250,32 @@ fun MarkdownDocument(
         return
     }
 
-    Column(
+    val blocks = remember(parsedDocument) {
+        val list = ArrayList<Node>()
+        var node = parsedDocument.firstChild
+        while (node != null) {
+            list.add(node)
+            node = node.next
+        }
+        list
+    }
+
+    LazyColumn(
+        state = lazyListState,
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        var node = parsedDocument.firstChild
-        while (node != null) {
+        items(
+            items = blocks,
+            key = { System.identityHashCode(it) }
+        ) { blockNode ->
             MarkdownNodeRenderer(
-                node = node,
+                node = blockNode,
                 baseDir = baseDir,
                 onLinkClick = onLinkClick
             )
-            node = node.next
         }
     }
 }
@@ -883,6 +899,7 @@ private fun MarkdownImage(image: Image, baseDir: File?) {
     }
 }
 
+@Suppress("DEPRECATION")
 @Composable
 private fun MarkdownClickableText(
     annotatedString: AnnotatedString,

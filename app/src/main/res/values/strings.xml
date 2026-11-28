@@ -40,6 +40,7 @@
     <string name="action_settings">Settings</string>
     <string name="action_open">Open</string>
     <string name="action_open_with">Open with</string>
+    <string name="action_open_as_archive">Open as archive</string>
     <string name="action_open_location">Open location</string>
     <string name="action_copy_path">Copy as path</string>
     <string name="action_select_all">Select All</string>
@@ -417,8 +418,8 @@
     <string name="notif_completion_couldnt_finish">Couldn\'t finish %1$s</string>
 
     <!-- Notification Primer -->
-    <string name="notif_primer_title">Stay updated on transfers</string>
-    <string name="notif_primer_description">Rose can notify you with live progress while a file downloads in the background - so you always know when it\'s saved offline.</string>
+    <string name="notif_primer_title">Stay updated on background tasks</string>
+    <string name="notif_primer_description">ROSE uses notifications to show real-time progress for file transfers, downloads, and running background services like the FTP server.</string>
 
     <!-- Updates -->
     <string name="settings_section_updates">Updates</string>
@@ -471,6 +472,15 @@
     <string name="toast_cannot_copy_into_subfolder" tools:ignore="MissingTranslation">Cannot copy a folder into itself or its subfolder</string>
     <string name="toast_cannot_move_into_subfolder" tools:ignore="MissingTranslation">Cannot move a folder into itself or its subfolder</string>
     <string name="permission_placeholder_waiting">Waiting for storage permissions…</string>
+    <string name="storage_permission_required_title">All files access required</string>
+    <string name="storage_permission_required_desc">ROSE is a full-featured file manager. To browse, organize, copy, and manage files on your device, please allow access to manage all files.</string>
+    <string name="action_grant_permission">Enable Storage Permission</string>
+    <string name="delete_items_prompt">Delete %1$d items?</string>
+    <string name="delete_single_prompt">Delete \"%1$s\"?</string>
+    <string name="delete_items_notice_recycle">%1$d items will be moved to the Recycle Bin and kept for 30 days.</string>
+    <string name="delete_single_notice_recycle">This item will be moved to the Recycle Bin and kept for 30 days.</string>
+    <string name="delete_items_notice_permanent">%1$d items will be permanently deleted from this device. This cannot be undone.</string>
+    <string name="delete_single_notice_permanent">This item will be permanently deleted from this device. This cannot be undone.</string>
 
     <!-- Document Viewer & Text Editor -->
     <string name="doc_reader_title">Document</string>

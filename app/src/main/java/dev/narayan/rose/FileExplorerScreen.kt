@@ -161,7 +161,8 @@ internal fun rememberCheckboxDragSelectState() = remember { CheckboxDragSelectSt
 private suspend fun PointerInputScope.detectCheckboxDragSelect(
     dragSelectState: CheckboxDragSelectState,
     displayedFiles: List<FileItem>,
-    viewModel: RoseViewModel
+    viewModel: RoseViewModel,
+    haptic: androidx.compose.ui.hapticfeedback.HapticFeedback? = null
 ) {
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
@@ -196,6 +197,7 @@ private suspend fun PointerInputScope.detectCheckboxDragSelect(
                 dragSelectState.initialSelectedPaths.clear()
                 viewModel.selectedFiles.forEach { dragSelectState.initialSelectedPaths.add(it.file.absolutePath) }
 
+                haptic?.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
                 viewModel.setSelected(displayedFiles[startIdx], dragSelectState.selectTarget)
                 dragSelectState.dragPosition = containerOrigin + change.position
                 continue
@@ -207,7 +209,7 @@ private suspend fun PointerInputScope.detectCheckboxDragSelect(
             val windowPos = containerOrigin + change.position
             dragSelectState.dragPosition = windowPos
 
-            performDragSelect(dragSelectState, displayedFiles, viewModel)
+            performDragSelect(dragSelectState, displayedFiles, viewModel, haptic)
         }
 
         dragSelectState.startIndex = -1
@@ -225,7 +227,8 @@ private suspend fun PointerInputScope.detectCheckboxDragSelect(
 private fun performDragSelect(
     state: CheckboxDragSelectState,
     files: List<FileItem>,
-    viewModel: RoseViewModel
+    viewModel: RoseViewModel,
+    haptic: androidx.compose.ui.hapticfeedback.HapticFeedback? = null
 ) {
     val pos = state.dragPosition ?: return
     val startIndex = state.startIndex
@@ -275,6 +278,7 @@ private fun performDragSelect(
     // Only trigger a ViewModel update if the target index has actually moved to a new item.
     if (targetIndex != -1 && targetIndex != state.lastTargetIndex) {
         state.lastTargetIndex = targetIndex
+        haptic?.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
         viewModel.setSelectedRange(
             files,
             minOf(startIndex, targetIndex),
@@ -299,14 +303,15 @@ fun FileExplorerScreen(
     isFromAllFiles: Boolean = false, // New parameter for seamless transition
     isFromQuickAccess: Boolean = false,
     resumePath: String? = null,
+    navKey: Long = 0L,
     sharedTransitionScope: SharedTransitionScope? = null, // New parameter
     animatedVisibilityScope: AnimatedVisibilityScope? = null, // New parameter
     onExitToHome: (() -> Unit)? = null,
     onFileClick: (FileItem) -> Unit = {},
     onOpenWithClick: (FileItem) -> Unit = {},
     onShareClick: (List<FileItem>) -> Unit = {},
-    listState: androidx.compose.foundation.lazy.LazyListState = androidx.compose.foundation.lazy.rememberLazyListState(),
-    gridState: androidx.compose.foundation.lazy.grid.LazyGridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState(),
+    passedListState: androidx.compose.foundation.lazy.LazyListState? = null,
+    passedGridState: androidx.compose.foundation.lazy.grid.LazyGridState? = null,
     backHandlerEnabled: Boolean = true,
     onSearchActiveChange: (Boolean) -> Unit = {},
     onOpenPath: ((String, FileItem?) -> Unit)? = null,
@@ -326,9 +331,10 @@ fun FileExplorerScreen(
     LaunchedEffect(isSearching) {
         onSearchActiveChange(isSearching)
     }
-    var currentView by remember(startPath, startCategory, startRecent, startFavourites) {
+    var currentView by remember(startPath, startCategory, startRecent, startFavourites, navKey) {
         mutableStateOf(
             when {
+                startPath != null -> "Files"
                 startCategory != null -> "Category"
                 startRecent -> "Recent"
                 startFavourites -> "Favourites"
@@ -339,9 +345,50 @@ fun FileExplorerScreen(
 
     // Screens: "Main", "Settings", "About"
     var activeScreen by remember { mutableStateOf("Main") }
-    var lastNonZipView by remember { mutableStateOf(currentView) }
+    var lastNonZipView by remember(startPath, startCategory, startRecent, startFavourites, navKey) {
+        mutableStateOf(
+            when {
+                startCategory != null -> "Category"
+                startRecent -> "Recent"
+                startFavourites -> "Favourites"
+                else -> "Files"
+            }
+        )
+    }
+    LaunchedEffect(currentView) {
+        if (currentView != "Files") {
+            lastNonZipView = currentView
+        }
+    }
     val screenEnterTime = remember { System.currentTimeMillis() }
     var lastBackClickTime by remember { mutableLongStateOf(0L) }
+
+    val activeScrollKey = when (currentView) {
+        "Files" -> if (viewModel.currentZipFile != null) {
+            "zip://${viewModel.currentZipFile?.absolutePath}:${viewModel.currentZipEntryPath}"
+        } else {
+            if (viewModel.currentPath.isNotEmpty()) viewModel.currentPath else (startPath ?: "")
+        }
+        "Category" -> "category:${viewModel.categoryTitle ?: ""}:${viewModel.categoryBucketId ?: ""}"
+        "Recent" -> "recent"
+        else -> currentView
+    }
+
+    val currentSavedPos = remember(activeScrollKey) {
+        if (activeScrollKey == "recent") null else viewModel.getScrollPosition(activeScrollKey)
+    }
+    val listState = remember(activeScrollKey) {
+        passedListState ?: androidx.compose.foundation.lazy.LazyListState(
+            firstVisibleItemIndex = currentSavedPos?.first ?: 0,
+            firstVisibleItemScrollOffset = currentSavedPos?.second ?: 0
+        )
+    }
+    val gridState = remember(activeScrollKey) {
+        passedGridState ?: androidx.compose.foundation.lazy.grid.LazyGridState(
+            firstVisibleItemIndex = currentSavedPos?.first ?: 0,
+            firstVisibleItemScrollOffset = currentSavedPos?.second ?: 0
+        )
+    }
 
     val canProcessItemClick: () -> Boolean = {
         val now = System.currentTimeMillis()
@@ -350,6 +397,12 @@ fun FileExplorerScreen(
             (now - screenEnterTime > 200L) &&
             (now - viewModel.lastNavigationTimestamp > 200L) &&
             (now - viewModel.lastSwipeToHomeTimestamp > 200L)
+    }
+
+    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+    val handleItemLongClick: (FileItem) -> Unit = { fileItem ->
+        haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+        viewModel.toggleSelection(fileItem)
     }
 
     val coroutineScope = rememberCoroutineScope()
@@ -370,6 +423,7 @@ fun FileExplorerScreen(
         }
     }
 
+    var lastCategoryResumeTime by remember { mutableLongStateOf(0L) }
     val lifecycleOwner: androidx.lifecycle.LifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event: androidx.lifecycle.Lifecycle.Event ->
@@ -381,10 +435,14 @@ fun FileExplorerScreen(
                 when {
                     currentView == "Recent" -> viewModel.loadRecentFiles()
                     currentView == "Category" -> {
-                        val type = viewModel.categoryFilterType
-                        val title = viewModel.categoryTitle
-                        val bucketId = viewModel.categoryBucketId
-                        if (type != null && title != null) viewModel.browseCategory(type, title, bucketId = bucketId)
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (now - lastCategoryResumeTime > 20_000L) {
+                            lastCategoryResumeTime = now
+                            val type = viewModel.categoryFilterType
+                            val title = viewModel.categoryTitle
+                            val bucketId = viewModel.categoryBucketId
+                            if (type != null && title != null) viewModel.browseCategory(type, title, bucketId = bucketId)
+                        }
                     }
                     else -> {
                         // Only auto-refresh if it's a normal directory view
@@ -401,7 +459,7 @@ fun FileExplorerScreen(
         }
     }
 
-    LaunchedEffect(startPath, startCategory, startRecent, startFavourites, resumePath) {
+    LaunchedEffect(startPath, startCategory, startRecent, startFavourites, resumePath, navKey) {
         if (highlightFile != null) {
             viewModel.highlightedFile = highlightFile
         }
@@ -414,23 +472,15 @@ fun FileExplorerScreen(
             return@LaunchedEffect
         }
         when {
-            startCategory != null -> {
-                if (viewModel.categoryFilterType != startCategory.first || (viewModel.categoryBucketId == null && viewModel.categoryTitle != startCategory.second) || (viewModel.categoryFiles.isEmpty() && !viewModel.isCategoryLoading)) {
-                    viewModel.browseCategory(startCategory.first, startCategory.second)
-                }
-            }
-            startRecent -> {
-                viewModel.clearScrollPosition("recent")
-                viewModel.loadRecentFiles()
-                listState.scrollToItem(0, 0)
-                gridState.scrollToItem(0, 0)
-            }
-            startFavourites -> {
-                viewModel.clearScrollPosition("favourites")
-                listState.scrollToItem(0, 0)
-                gridState.scrollToItem(0, 0)
-            }
             startPath != null -> {
+                currentView = "Files"
+                if (startCategory != null) {
+                    lastNonZipView = "Category"
+                } else if (startRecent) {
+                    lastNonZipView = "Recent"
+                } else if (startFavourites) {
+                    lastNonZipView = "Favourites"
+                }
                 if (SafManager.isSafUri(startPath)) {
                     viewModel.loadFiles(startPath)
                 } else if (!startPath.startsWith("content://")) {
@@ -449,6 +499,22 @@ fun FileExplorerScreen(
                         viewModel.loadFiles(startPath)
                     }
                 }
+            }
+            startCategory != null -> {
+                if (viewModel.categoryFilterType != startCategory.first || (viewModel.categoryBucketId == null && viewModel.categoryTitle != startCategory.second) || (viewModel.categoryFiles.isEmpty() && !viewModel.isCategoryLoading)) {
+                    viewModel.browseCategory(startCategory.first, startCategory.second)
+                }
+            }
+            startRecent -> {
+                viewModel.clearScrollPosition("recent")
+                viewModel.loadRecentFiles()
+                listState.scrollToItem(0, 0)
+                gridState.scrollToItem(0, 0)
+            }
+            startFavourites -> {
+                viewModel.clearScrollPosition("favourites")
+                listState.scrollToItem(0, 0)
+                gridState.scrollToItem(0, 0)
             }
         }
     }
@@ -470,8 +536,8 @@ fun FileExplorerScreen(
     }
 
     BackHandler(enabled = backHandlerEnabled) {
-        val now = System.currentTimeMillis()
-        if (now - lastBackClickTime < 350L) return@BackHandler
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastBackClickTime < 450L) return@BackHandler
         lastBackClickTime = now
 
         if (viewModel.propertiesFile != null) {
@@ -491,21 +557,35 @@ fun FileExplorerScreen(
             if (viewModel.currentZipEntryPath.isNotEmpty()) {
                 viewModel.navigateZipUp()
             } else {
-                // At zip root. Decide whether to exit to Home or return to parent folder.
-                if (fromHome && (viewModel.currentZipFile?.absolutePath == startPath || viewModel.currentZipSourcePath == startPath)) {
+                val zipFile = viewModel.currentZipFile
+                val zipSourcePath = viewModel.currentZipSourcePath
+                val isTempArchive = zipFile?.absolutePath?.contains("/cache/view_archives") == true ||
+                        zipFile?.absolutePath?.startsWith(context.cacheDir.absolutePath) == true
+
+                viewModel.closeArchive()
+
+                if (startCategory != null || lastNonZipView == "Category" || viewModel.categoryFilterType != null) {
+                    currentView = "Category"
+                    val catType = viewModel.categoryFilterType ?: startCategory?.first ?: FileType.APK
+                    val catTitle = viewModel.categoryTitle ?: startCategory?.second ?: "APKs"
+                    viewModel.browseCategory(catType, catTitle, bucketId = viewModel.categoryBucketId)
+                } else if (lastNonZipView == "Recent" || startRecent) {
+                    currentView = "Recent"
+                    viewModel.loadRecentFiles()
+                } else if (lastNonZipView == "Favourites" || startFavourites) {
+                    currentView = "Favourites"
+                } else if (fromHome && (zipFile?.absolutePath == startPath || zipSourcePath == startPath || isTempArchive)) {
                     onExitToHome?.invoke() ?: (context as? android.app.Activity)?.finish()
-                } else if (lastNonZipView != "Files") {
-                    currentView = lastNonZipView
-                    if (currentView == "Recent") viewModel.loadRecentFiles()
-                    else if (currentView == "Category") {
-                        val type = viewModel.categoryFilterType
-                        val title = viewModel.categoryTitle
-                        if (type != null && title != null) viewModel.browseCategory(type, title, bucketId = viewModel.categoryBucketId)
-                    }
-                    viewModel.closeArchive()
+                } else if (isTempArchive) {
+                    onExitToHome?.invoke() ?: (context as? android.app.Activity)?.finish()
                 } else {
-                    viewModel.closeArchive()
-                    viewModel.loadFiles(viewModel.currentPath)
+                    val parent = zipFile?.parentFile
+                    if (parent != null && !parent.absolutePath.startsWith(context.cacheDir.absolutePath) && parent.exists()) {
+                        currentView = "Files"
+                        viewModel.loadFiles(parent.absolutePath)
+                    } else {
+                        onExitToHome?.invoke() ?: (context as? android.app.Activity)?.finish()
+                    }
                 }
             }
         } else if (currentView == "Category") {
@@ -520,17 +600,9 @@ fun FileExplorerScreen(
             viewModel.exitCategoryMode()
             onExitToHome?.invoke() ?: (context as? android.app.Activity)?.finish()
         } else {
-            // Quick Access (and any other fromHome entry point, e.g. a file's
-            // "Open location") opens a folder that isn't actually the storage
-            // root, so the old `navigateUp()` call below happily found a real
-            // parent to go to and walked into it instead of returning to
-            // Home - back from e.g. Downloads landed in the parent of
-            // Downloads rather than the home screen. Only once the user has
-            // navigated at least one level deeper than the Quick Access entry
-            // point should back start climbing the folder tree; from the
-            // entry point itself, back should always return straight to Home
-            // (whose scroll position is already preserved separately).
             if (fromHome && viewModel.currentPath == startPath) {
+                onExitToHome?.invoke() ?: (context as? android.app.Activity)?.finish()
+            } else if (viewModel.currentPath.startsWith(context.cacheDir.absolutePath)) {
                 onExitToHome?.invoke() ?: (context as? android.app.Activity)?.finish()
             } else if (!viewModel.navigateUp()) {
                 onExitToHome?.invoke() ?: (context as? android.app.Activity)?.finish()
@@ -538,14 +610,18 @@ fun FileExplorerScreen(
         }
     }
 
+    val favouriteFileItems = remember(viewModel.favouriteFiles, viewModel.sortBy, viewModel.sortOrder, viewModel.foldersFirst) {
+        viewModel.sortFileList(viewModel.getFavouriteFileItems())
+    }
+
     val displayedFiles = if (isSearching && searchQuery.isNotBlank()) {
         if (currentView == "Category") viewModel.searchResults
-        else if (currentView == "Favourites") viewModel.sortFileList(viewModel.getFavouriteFileItems().filter { it.name.contains(searchQuery, ignoreCase = true) })
+        else if (currentView == "Favourites") favouriteFileItems.filter { it.name.contains(searchQuery, ignoreCase = true) }
         else viewModel.filteredSearchResults
     } else if (currentView == "Recent") {
         viewModel.recentFiles
     } else if (currentView == "Favourites") {
-        viewModel.sortFileList(viewModel.getFavouriteFileItems())
+        favouriteFileItems
     } else if (currentView == "Category") {
         viewModel.categoryFiles
     } else {
@@ -559,21 +635,7 @@ fun FileExplorerScreen(
     }
 
 
-    // With the full-screen crossfade no longer keyed on `path`, the LazyColumn/LazyVerticalGrid
-    // call sites persist across folder navigation, so their scroll state persists too unless we
-    // reset it ourselves. Key this on whatever actually identifies "a different list of files":
-    // the path for "Files" (including archive file & inner entry path for virtual zip views),
-    // the category title for "Category", and a constant for "Recent".
-    val activeScrollKey = when (currentView) {
-        "Files" -> if (viewModel.currentZipFile != null) {
-            "zip://${viewModel.currentZipFile?.absolutePath}:${viewModel.currentZipEntryPath}"
-        } else {
-            viewModel.currentPath
-        }
-        "Category" -> "category:${viewModel.categoryTitle ?: ""}:${viewModel.categoryBucketId ?: ""}"
-        "Recent" -> "recent"
-        else -> currentView
-    }
+
 
     var refreshAnimationToken by remember { mutableStateOf(0) }
     var isPullRefreshing by remember { mutableStateOf(false) }
@@ -600,29 +662,13 @@ fun FileExplorerScreen(
     var lastScrollResetKey by remember { mutableStateOf(scrollResetKey) }
     var pendingScrollReset by remember { mutableStateOf(false) }
 
-    if (scrollResetKey != lastScrollResetKey) {
-        pendingScrollReset = true
-    }
-
     LaunchedEffect(scrollResetKey) {
-        pendingScrollReset = true
-    }
-    LaunchedEffect(displayedFiles, pendingScrollReset) {
-        if (pendingScrollReset && displayedFiles.isNotEmpty()) {
-            // Material Files style: check if we have a saved scroll position for
-            // this path (e.g. from navigating back). If so, restore it; otherwise
-            // start at the top for a new folder/sort.
-            val savedPos = if (activeScrollKey == "recent") null else viewModel.getScrollPosition(activeScrollKey)
-            if (savedPos != null) {
-                val targetIndex = savedPos.first.coerceIn(0, (displayedFiles.size - 1).coerceAtLeast(0))
-                listState.scrollToItem(targetIndex, savedPos.second)
-                gridState.scrollToItem(targetIndex, savedPos.second)
-            } else {
-                listState.scrollToItem(0)
-                gridState.scrollToItem(0)
-            }
-            pendingScrollReset = false
+        if (scrollResetKey != lastScrollResetKey) {
+            pendingScrollReset = true
+            listState.scrollToItem(0)
+            gridState.scrollToItem(0)
             lastScrollResetKey = scrollResetKey
+            pendingScrollReset = false
         }
     }
 
@@ -653,15 +699,9 @@ fun FileExplorerScreen(
     // To avoid saving the OLD path's scroll position into the NEW path's
     // slot immediately after navigation, we track the 'active' path separately
     // and only update it once the corresponding list has actually arrived.
-    var pathForSaving by remember { mutableStateOf(activeScrollKey) }
-    LaunchedEffect(displayedFiles, viewModel.isLoading, activeScrollKey) {
-        if (!viewModel.isLoading && displayedFiles.isNotEmpty()) {
-            pathForSaving = activeScrollKey
-        }
-    }
-
-    LaunchedEffect(listState, gridState, pathForSaving, currentView, currentIsGridView) {
-        if (pathForSaving.isNotEmpty()) {
+    // Continuously save the current scroll position for the active path.
+    LaunchedEffect(listState, gridState, activeScrollKey, currentView, currentIsGridView) {
+        if (activeScrollKey.isNotEmpty() && activeScrollKey != "recent") {
             snapshotFlow {
                 if (currentIsGridView) {
                     if (gridState.layoutInfo.visibleItemsInfo.isNotEmpty()) {
@@ -673,8 +713,8 @@ fun FileExplorerScreen(
                     } else null
                 }
             }.collect { pos ->
-                if (pos != null && pathForSaving == activeScrollKey) {
-                    viewModel.saveScrollPosition(pathForSaving, pos.first, pos.second)
+                if (pos != null) {
+                    viewModel.saveScrollPosition(activeScrollKey, pos.first, pos.second)
                 }
             }
         }
@@ -728,7 +768,34 @@ fun FileExplorerScreen(
                     }
 
                     // Sync selection while scrolling even if the finger is perfectly still
-                    performDragSelect(checkboxDragSelectState, displayedFiles, viewModel)
+                    performDragSelect(checkboxDragSelectState, displayedFiles, viewModel, haptic)
+                }
+            }
+        }
+    }
+
+    // Prefetch upcoming thumbnails for ultra-smooth 120Hz scrolling
+    val coilImageLoader = remember { coil.Coil.imageLoader(context) }
+    LaunchedEffect(displayedFiles, listState.firstVisibleItemIndex, gridState.firstVisibleItemIndex, currentIsGridView) {
+        val firstVisible = if (currentIsGridView) gridState.firstVisibleItemIndex else listState.firstVisibleItemIndex
+        val lookaheadStart = (firstVisible + 10).coerceAtMost(displayedFiles.size)
+        val lookaheadEnd = (lookaheadStart + 12).coerceAtMost(displayedFiles.size)
+        if (lookaheadStart < lookaheadEnd) {
+            withContext(Dispatchers.IO) {
+                for (i in lookaheadStart until lookaheadEnd) {
+                    val item = displayedFiles.getOrNull(i) ?: continue
+                    if (item.fileType == FileType.IMAGE || item.fileType == FileType.VIDEO) {
+                        if (!SafManager.isRestrictedPath(item.file.absolutePath) && !SafManager.isSafUri(item.file.absolutePath)) {
+                            val request = ImageRequest.Builder(context)
+                                .data(item.file)
+                                .memoryCacheKey("${item.file.absolutePath}_${item.lastModified}")
+                                .size(128)
+                                .allowHardware(true)
+                                .bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
+                                .build()
+                            coilImageLoader.enqueue(request)
+                        }
+                    }
                 }
             }
         }
@@ -759,7 +826,14 @@ fun FileExplorerScreen(
     }
 
     val isAtInitialQuickAccessRoot = isFromQuickAccess && !hasLeftQuickAccessRoot && (viewModel.currentPath == startPath || viewModel.currentPath.isEmpty())
-    val skipEntranceAnimation = currentView == "Recent" || isAtInitialQuickAccessRoot
+    val initialFirstVisibleIndex = remember(scrollResetKey) { currentSavedPos?.first ?: 0 }
+    var hasScrolledInCurrentFolder by remember(scrollResetKey) { mutableStateOf(false) }
+    LaunchedEffect(scrollResetKey, listState.isScrollInProgress, gridState.isScrollInProgress) {
+        if (listState.isScrollInProgress || gridState.isScrollInProgress) {
+            hasScrolledInCurrentFolder = true
+        }
+    }
+    val skipEntranceAnimation = currentView == "Recent" || isAtInitialQuickAccessRoot || hasScrolledInCurrentFolder
 
     // Live folder updates (silentRefresh from the FileObserver/poll in the
     // ViewModel) swap `files` in place without touching scrollResetKey, so
@@ -947,8 +1021,8 @@ fun FileExplorerScreen(
                                     }
                                     else -> {
                                         val handleBack = handleBackLabel@{
-                                            val now = System.currentTimeMillis()
-                                            if (now - lastBackClickTime < 350L) return@handleBackLabel
+                                            val now = android.os.SystemClock.elapsedRealtime()
+                                            if (now - lastBackClickTime < 450L) return@handleBackLabel
                                             lastBackClickTime = now
 
                                             if (viewModel.propertiesFile != null) {
@@ -965,20 +1039,37 @@ fun FileExplorerScreen(
                                             } else if (viewModel.currentZipFile != null) {
                                                 if (viewModel.currentZipEntryPath.isNotEmpty()) {
                                                     viewModel.navigateZipUp()
-                                                } else if (fromHome && (viewModel.currentZipFile?.absolutePath == startPath || viewModel.currentZipSourcePath == startPath)) {
-                                                    onExitToHome?.invoke() ?: (context as? android.app.Activity)?.finish()
-                                                } else if (lastNonZipView != "Files") {
-                                                    currentView = lastNonZipView
-                                                    if (currentView == "Recent") viewModel.loadRecentFiles()
-                                                    else if (currentView == "Category") {
-                                                        val type = viewModel.categoryFilterType
-                                                        val title = viewModel.categoryTitle
-                                                        if (type != null && title != null) viewModel.browseCategory(type, title, bucketId = viewModel.categoryBucketId)
-                                                    }
-                                                    viewModel.closeArchive()
                                                 } else {
+                                                    val zipFile = viewModel.currentZipFile
+                                                     val zipSourcePath = viewModel.currentZipSourcePath
+                                                     val isTempArchive = zipFile?.absolutePath?.contains("/cache/view_archives") == true ||
+                                                             zipFile?.absolutePath?.startsWith(context.cacheDir.absolutePath) == true
+
                                                     viewModel.closeArchive()
-                                                    viewModel.loadFiles(viewModel.currentPath)
+
+                                                    if (startCategory != null || lastNonZipView == "Category" || viewModel.categoryFilterType != null) {
+                                                        currentView = "Category"
+                                                        val catType = viewModel.categoryFilterType ?: startCategory?.first ?: FileType.APK
+                                                        val catTitle = viewModel.categoryTitle ?: startCategory?.second ?: "APKs"
+                                                        viewModel.browseCategory(catType, catTitle, bucketId = viewModel.categoryBucketId)
+                                                    } else if (lastNonZipView == "Recent" || startRecent) {
+                                                        currentView = "Recent"
+                                                        viewModel.loadRecentFiles()
+                                                    } else if (lastNonZipView == "Favourites" || startFavourites) {
+                                                        currentView = "Favourites"
+                                                    } else if (fromHome && (zipFile?.absolutePath == startPath || zipSourcePath == startPath || isTempArchive)) {
+                                                        onExitToHome?.invoke() ?: (context as? android.app.Activity)?.finish()
+                                                    } else if (isTempArchive) {
+                                                        onExitToHome?.invoke() ?: (context as? android.app.Activity)?.finish()
+                                                    } else {
+                                                        val parent = zipFile?.parentFile
+                                                        if (parent != null && !parent.absolutePath.startsWith(context.cacheDir.absolutePath) && parent.exists()) {
+                                                            currentView = "Files"
+                                                            viewModel.loadFiles(parent.absolutePath)
+                                                        } else {
+                                                            onExitToHome?.invoke() ?: (context as? android.app.Activity)?.finish()
+                                                        }
+                                                    }
                                                 }
                                             } else if (currentView == "Category") {
                                                 if (viewModel.categoryBucketId != null) {
@@ -993,6 +1084,8 @@ fun FileExplorerScreen(
                                                 onExitToHome?.invoke() ?: (context as? android.app.Activity)?.finish()
                                             } else {
                                                 if (fromHome && viewModel.currentPath == startPath) {
+                                                    onExitToHome?.invoke() ?: (context as? android.app.Activity)?.finish()
+                                                } else if (viewModel.currentPath.startsWith(context.cacheDir.absolutePath)) {
                                                     onExitToHome?.invoke() ?: (context as? android.app.Activity)?.finish()
                                                 } else if (!viewModel.navigateUp()) {
                                                     onExitToHome?.invoke() ?: (context as? android.app.Activity)?.finish()
@@ -1330,7 +1423,8 @@ fun FileExplorerScreen(
                                     detectCheckboxDragSelect(
                                         dragSelectState = checkboxDragSelectState,
                                         displayedFiles = effectiveDisplayedFiles,
-                                        viewModel = viewModel
+                                        viewModel = viewModel,
+                                        haptic = haptic
                                     )
                                 }
                             } else Modifier
@@ -1529,7 +1623,66 @@ fun FileExplorerScreen(
                                                     )
                                                 } else {
                                                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                                        Text(if (searchQuery.isEmpty()) stringResource(R.string.no_files_found) else stringResource(R.string.no_results_for_query, searchQuery))
+                                                        if (searchQuery.isNotEmpty()) {
+                                                            Text(stringResource(R.string.no_results_for_query, searchQuery))
+                                                        } else {
+                                                            Column(
+                                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                                verticalArrangement = Arrangement.Center,
+                                                                modifier = Modifier.padding(32.dp)
+                                                            ) {
+                                                                Box(
+                                                                    modifier = Modifier
+                                                                        .size(72.dp)
+                                                                        .clip(CircleShape)
+                                                                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+                                                                    contentAlignment = Alignment.Center
+                                                                ) {
+                                                                    Icon(
+                                                                        Icons.Default.FolderOpen,
+                                                                        contentDescription = null,
+                                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                                                        modifier = Modifier.size(36.dp)
+                                                                    )
+                                                                }
+                                                                Spacer(modifier = Modifier.height(16.dp))
+                                                                Text(
+                                                                    text = stringResource(R.string.no_files_found),
+                                                                    style = MaterialTheme.typography.titleMedium,
+                                                                    fontWeight = FontWeight.SemiBold,
+                                                                    color = MaterialTheme.colorScheme.onSurface
+                                                                )
+                                                                if (currentView == "Files" && viewModel.currentZipFile == null) {
+                                                                    Spacer(modifier = Modifier.height(6.dp))
+                                                                    Text(
+                                                                        text = "Tap below to create a file or folder",
+                                                                        style = MaterialTheme.typography.bodySmall,
+                                                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                                                                    )
+                                                                    Spacer(modifier = Modifier.height(16.dp))
+                                                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                                                        FilledTonalButton(
+                                                                            onClick = { showCreateFolderDialog = true },
+                                                                            shape = RoundedCornerShape(10.dp),
+                                                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                                                                        ) {
+                                                                            Icon(Icons.Default.CreateNewFolder, null, modifier = Modifier.size(16.dp))
+                                                                            Spacer(modifier = Modifier.width(6.dp))
+                                                                            Text(stringResource(R.string.action_new_folder), style = MaterialTheme.typography.labelMedium)
+                                                                        }
+                                                                        OutlinedButton(
+                                                                            onClick = { showCreateFileDialog = true },
+                                                                            shape = RoundedCornerShape(10.dp),
+                                                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                                                                        ) {
+                                                                            Icon(Icons.Default.NoteAdd, null, modifier = Modifier.size(16.dp))
+                                                                            Spacer(modifier = Modifier.width(6.dp))
+                                                                            Text(stringResource(R.string.action_new_file), style = MaterialTheme.typography.labelMedium)
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1606,7 +1759,7 @@ fun FileExplorerScreen(
                                                                     }
                                                                 },
                                                                 onLongClick = {
-                                                                    viewModel.toggleSelection(fileItem)
+                                                                    handleItemLongClick(fileItem)
                                                                 }
                                                             )
                                                         }
@@ -1628,7 +1781,7 @@ fun FileExplorerScreen(
                                                                 showDetails = viewModel.showDetails,
                                                                 showExtension = viewModel.showFileExtensions,
                                                                 showListDividers = viewModel.showListDividers,
-                                                                isVirtual = false,
+                                                                isVirtual = viewModel.currentZipFile != null && currentView == "Files",
                                                                 clipboardHasFiles = viewModel.clipboardFiles.isNotEmpty(),
                                                                 index = index,
                                                                 scrollResetKey = scrollResetKey,
@@ -1651,7 +1804,7 @@ fun FileExplorerScreen(
                                                                     }
                                                                 },
                                                                 onLongClick = {
-                                                                    viewModel.toggleSelection(fileItem)
+                                                                    handleItemLongClick(fileItem)
                                                                 },
                                                                 onDelete = {
                                                                     val totalSize = fileItem.size
@@ -1666,8 +1819,12 @@ fun FileExplorerScreen(
                                                                 onOpenWith = { onOpenWithClick(fileItem) },
                                                                 onShare = { onShareClick(listOf(fileItem)) },
                                                                 onCopy = {
+                                                                    val isInsideZip = viewModel.currentZipFile != null
                                                                     viewModel.copySingle(fileItem)
-                                                                    if (currentView == "Category" || currentView == "Recent" || currentView == "Favourites") {
+                                                                    if (isInsideZip) {
+                                                                        viewModel.closeArchive()
+                                                                    }
+                                                                    if (currentView == "Category" || currentView == "Recent" || currentView == "Favourites" || isInsideZip) {
                                                                         coroutineScope.launch {
                                                                             kotlinx.coroutines.yield()
                                                                             onOpenPath?.invoke(Environment.getExternalStorageDirectory().absolutePath, null)
@@ -1683,10 +1840,43 @@ fun FileExplorerScreen(
                                                                         }
                                                                     }
                                                                 },
-                                                                onOpenLocation = null,
+                                                                onOpenLocation = if (searchQuery.isNotEmpty() || currentView == "Recent" || currentView == "Favourites" || currentView == "Category") {
+                                                                    {
+                                                                        val parent = fileItem.file.parentFile
+                                                                        if (parent != null) {
+                                                                            isSearching = false
+                                                                            searchQuery = ""
+                                                                            if ((currentView == "Recent" || currentView == "Favourites" || currentView == "Category") && onOpenPath != null) {
+                                                                                onOpenPath(parent.absolutePath, fileItem)
+                                                                            } else {
+                                                                                viewModel.navigateTo(parent, true)
+                                                                                viewModel.highlightedFile = fileItem
+                                                                                currentView = "Files"
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                } else null,
                                                                 onExtract = {
-                                                                    viewModel.prepareExtraction(fileItem.file)
-                                                                    Toast.makeText(context, context.getString(R.string.toast_archive_ready_extract), Toast.LENGTH_SHORT).show()
+                                                                    val entries = if (fileItem.zipEntryPath != null) listOf(fileItem.zipEntryPath) else null
+                                                                    if (currentView == "Category" || currentView == "Recent" || currentView == "Favourites") {
+                                                                        viewModel.prepareExtraction(fileItem.file, entries)
+                                                                        Toast.makeText(context, context.getString(R.string.toast_archive_ready_extract), Toast.LENGTH_SHORT).show()
+                                                                    } else {
+                                                                        if (entries != null) {
+                                                                            viewModel.prepareExtraction(fileItem.file, entries)
+                                                                        }
+                                                                        showExtractionDialog = fileItem
+                                                                    }
+                                                                },
+                                                                onOpenArchive = {
+                                                                    if (isSearching) {
+                                                                        isSearching = false
+                                                                        searchQuery = ""
+                                                                        viewModel.searchFiles("")
+                                                                    }
+                                                                    lastNonZipView = currentView
+                                                                    viewModel.openArchive(fileItem.file)
+                                                                    currentView = "Files"
                                                                 },
                                                                 onProperties = { viewModel.showProperties(fileItem) },
                                                                 viewModel = viewModel,
@@ -1731,7 +1921,7 @@ fun FileExplorerScreen(
                                                                     showDetails = viewModel.showDetails,
                                                                     showExtension = viewModel.showFileExtensions,
                                                                     iconSize = viewModel.gridItemSize.iconSize,
-                                                                    isVirtual = viewModel.currentZipFile != null,
+                                                                    isVirtual = viewModel.currentZipFile != null && currentView == "Files",
                                                                     index = indexInFullList,
                                                                     scrollResetKey = scrollResetKey,
                                                                     hasAnimatedBefore = skipEntranceAnimation || animatedItemKeys.contains(fileItem.file.absolutePath),
@@ -1785,7 +1975,7 @@ fun FileExplorerScreen(
                                                                         }
                                                                     },
                                                                     onLongClick = {
-                                                                        viewModel.toggleSelection(fileItem)
+                                                                        handleItemLongClick(fileItem)
                                                                     }
                                                                 )
                                                             }
@@ -1802,8 +1992,8 @@ fun FileExplorerScreen(
                                                             showDetails = viewModel.showDetails,
                                                             showExtension = viewModel.showFileExtensions,
                                                             iconSize = viewModel.gridItemSize.iconSize,
-                                                            isVirtual = viewModel.currentZipFile != null,
-                                                            index = index, // Pass index for staggered animation
+                                                            isVirtual = viewModel.currentZipFile != null && currentView == "Files",
+                                                            index = (index - initialFirstVisibleIndex).coerceAtLeast(0), // Pass index for staggered animation
                                                             scrollResetKey = scrollResetKey, // Pass key to restart animation on path change
                                                             hasAnimatedBefore = skipEntranceAnimation || animatedItemKeys.contains(fileItem.file.absolutePath),
                                                             onAnimationStart = { animatedItemKeys.add(fileItem.file.absolutePath) },
@@ -1856,7 +2046,7 @@ fun FileExplorerScreen(
                                                                 }
                                                             },
                                                             onLongClick = {
-                                                                viewModel.toggleSelection(fileItem)
+                                                                handleItemLongClick(fileItem)
                                                             }
                                                         )
                                                     }
@@ -1894,7 +2084,7 @@ fun FileExplorerScreen(
                                                                     showDetails = if (fileItem.isDirectory && isRoot) false else viewModel.showDetails,
                                                                     showExtension = viewModel.showFileExtensions,
                                                                     showListDividers = viewModel.showListDividers,
-                                                                    isVirtual = viewModel.currentZipFile != null,
+                                                                    isVirtual = viewModel.currentZipFile != null && currentView == "Files",
                                                                     clipboardHasFiles = viewModel.clipboardFiles.isNotEmpty(),
                                                                     index = indexInFullList,
                                                                     scrollResetKey = scrollResetKey,
@@ -1948,7 +2138,7 @@ fun FileExplorerScreen(
                                                                         }
                                                                     },
                                                                     onLongClick = {
-                                                                        viewModel.toggleSelection(fileItem)
+                                                                        handleItemLongClick(fileItem)
                                                                     },
                                                                     onDelete = {
                                                                         if (viewModel.confirmBeforeDelete || fileItem.size > LARGE_FILE_THRESHOLD) {
@@ -1962,8 +2152,12 @@ fun FileExplorerScreen(
                                                                     onOpenWith = { onOpenWithClick(fileItem) },
                                                                     onShare = { onShareClick(listOf(fileItem)) },
                                                                     onCopy = {
+                                                                        val isInsideZip = viewModel.currentZipFile != null
                                                                         viewModel.copySingle(fileItem)
-                                                                        if (currentView == "Category" || currentView == "Recent" || currentView == "Favourites") {
+                                                                        if (isInsideZip) {
+                                                                            viewModel.closeArchive()
+                                                                        }
+                                                                        if (currentView == "Category" || currentView == "Recent" || currentView == "Favourites" || isInsideZip) {
                                                                             coroutineScope.launch {
                                                                                 kotlinx.coroutines.yield()
                                                                                 onOpenPath?.invoke(Environment.getExternalStorageDirectory().absolutePath, null)
@@ -1979,7 +2173,7 @@ fun FileExplorerScreen(
                                                                             }
                                                                         }
                                                                     },
-                                                                    onOpenLocation = if (searchQuery.isNotEmpty() || currentView == "Recent" || currentView == "Favourites") {
+                                                                    onOpenLocation = if (searchQuery.isNotEmpty() || currentView == "Recent" || currentView == "Favourites" || currentView == "Category") {
                                                                         {
                                                                             val parent = fileItem.file.parentFile
                                                                             if (parent != null) {
@@ -2040,9 +2234,9 @@ fun FileExplorerScreen(
                                                             showDetails = if (fileItem.isDirectory && isRoot) false else viewModel.showDetails,
                                                             showExtension = viewModel.showFileExtensions,
                                                             showListDividers = viewModel.showListDividers,
-                                                            isVirtual = viewModel.currentZipFile != null,
+                                                            isVirtual = viewModel.currentZipFile != null && currentView == "Files",
                                                             clipboardHasFiles = viewModel.clipboardFiles.isNotEmpty(),
-                                                            index = index, // Pass index for staggered animation
+                                                            index = (index - initialFirstVisibleIndex).coerceAtLeast(0), // Pass index for staggered animation
                                                             scrollResetKey = scrollResetKey, // Pass key to restart animation on path change
                                                             hasAnimatedBefore = skipEntranceAnimation || animatedItemKeys.contains(fileItem.file.absolutePath),
                                                             onAnimationStart = { animatedItemKeys.add(fileItem.file.absolutePath) },
@@ -2094,7 +2288,7 @@ fun FileExplorerScreen(
                                                                 }
                                                             },
                                                             onLongClick = {
-                                                                viewModel.toggleSelection(fileItem)
+                                                                handleItemLongClick(fileItem)
                                                             },
                                                             onDelete = {
                                                                 if (viewModel.confirmBeforeDelete || fileItem.size > LARGE_FILE_THRESHOLD) {
@@ -2108,8 +2302,12 @@ fun FileExplorerScreen(
                                                             onOpenWith = { onOpenWithClick(fileItem) },
                                                             onShare = { onShareClick(listOf(fileItem)) },
                                                             onCopy = {
+                                                                val isInsideZip = viewModel.currentZipFile != null
                                                                 viewModel.copySingle(fileItem)
-                                                                if (currentView == "Category" || currentView == "Recent" || currentView == "Favourites") {
+                                                                if (isInsideZip) {
+                                                                    viewModel.closeArchive()
+                                                                }
+                                                                if (currentView == "Category" || currentView == "Recent" || currentView == "Favourites" || isInsideZip) {
                                                                     coroutineScope.launch {
                                                                         kotlinx.coroutines.yield()
                                                                         onOpenPath?.invoke(Environment.getExternalStorageDirectory().absolutePath, null)
@@ -2125,7 +2323,7 @@ fun FileExplorerScreen(
                                                                     }
                                                                 }
                                                             },
-                                                            onOpenLocation = if (searchQuery.isNotEmpty() || currentView == "Recent" || currentView == "Favourites") {
+                                                            onOpenLocation = if (searchQuery.isNotEmpty() || currentView == "Recent" || currentView == "Favourites" || currentView == "Category") {
                                                                 {
                                                                     val parent = fileItem.file.parentFile
                                                                     if (parent != null) {
@@ -2301,6 +2499,7 @@ sealed class PendingDelete {
     data class Selection(val count: Int, val totalSize: Long = 0L) : PendingDelete()
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DeleteConfirmationDialog(
     useRecycleBin: Boolean,
@@ -2313,161 +2512,156 @@ fun DeleteConfirmationDialog(
         is PendingDelete.Single -> pending.fileItem.size
         is PendingDelete.Selection -> pending.totalSize
     }
+    val count = when (pending) {
+        is PendingDelete.Single -> 1
+        is PendingDelete.Selection -> pending.count
+    }
+    val singleName = (pending as? PendingDelete.Single)?.fileItem?.name ?: ""
     val isLarge = totalSize > LARGE_FILE_THRESHOLD
     var permanently by remember { mutableStateOf(!useRecycleBin) }
 
-    AlertDialog(
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        icon = {
-            Box(
-                modifier = Modifier
-                    .size(54.dp)
-                    .background(
-                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.8f),
-                        shape = RoundedCornerShape(18.dp)
-                    ),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = if (permanently) Icons.Default.DeleteForever else Icons.Default.Delete,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.size(28.dp)
-                )
-            }
-        },
-        title = {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                val titleText = when {
-                    isLarge -> stringResource(R.string.delete_large_item_title)
-                    pending is PendingDelete.Single -> {
-                        val name = pending.fileItem.name
-                        if (name.length <= 26) stringResource(R.string.delete_single_confirm, name)
-                        else if (pending.fileItem.isDirectory) stringResource(R.string.delete_folder_title)
-                        else stringResource(R.string.delete_file_title)
-                    }
-                    pending is PendingDelete.Selection -> {
-                        if (pending.count == 1) stringResource(R.string.delete_one_item_title)
-                        else stringResource(R.string.delete_items_title, pending.count)
-                    }
-                    else -> stringResource(R.string.delete_item_title)
-                }
-                Text(
-                    text = titleText,
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.Bold,
-                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (isLarge) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = stringResource(R.string.delete_total_size, formatFileSize(totalSize)),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.error,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
-        },
-        text = {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                if (pending is PendingDelete.Single && pending.fileItem.name.length > 26) {
-                    Text(
-                        text = pending.fileItem.name,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(bottom = 6.dp)
-                    )
-                }
-
-                val statusText = if (useRecycleBin && !permanently) {
-                    stringResource(R.string.delete_moved_to_bin_short)
-                } else {
-                    stringResource(R.string.delete_cannot_be_undone_short)
-                }
-
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                )
-
-                if (!isOnRemovableStorage && (useRecycleBin || isLarge)) {
-                    Spacer(modifier = Modifier.height(16.dp))
-                    Surface(
-                        onClick = { permanently = !permanently },
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (permanently) MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.3f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 8.dp)
-                        ) {
-                            Checkbox(
-                                checked = permanently,
-                                onCheckedChange = { permanently = it },
-                                colors = CheckboxDefaults.colors(
-                                    checkedColor = MaterialTheme.colorScheme.error,
-                                    checkmarkColor = MaterialTheme.colorScheme.onError
-                                )
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                stringResource(R.string.delete_permanently),
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = if (permanently) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (permanently) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onConfirm(permanently) },
-                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                shape = RoundedCornerShape(14.dp),
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
-            ) {
-                Icon(
-                    imageVector = if (permanently) Icons.Default.DeleteForever else Icons.Default.Delete,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    stringResource(R.string.action_delete),
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-        },
-        dismissButton = {
-            TextButton(
-                onClick = onDismiss,
-                shape = RoundedCornerShape(14.dp)
-            ) {
-                Text(stringResource(R.string.action_cancel))
-            }
-        },
-        shape = RoundedCornerShape(28.dp),
+        sheetState = sheetState,
+        dragHandle = null,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-    )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .padding(top = 24.dp, bottom = 16.dp)
+                .navigationBarsPadding(),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            val titleText = when {
+                pending is PendingDelete.Single -> {
+                    if (singleName.length <= 26) stringResource(R.string.delete_single_prompt, singleName)
+                    else if (pending.fileItem.isDirectory) stringResource(R.string.delete_folder_title)
+                    else stringResource(R.string.delete_file_title)
+                }
+                count == 1 -> stringResource(R.string.delete_one_item_title)
+                else -> stringResource(R.string.delete_items_prompt, count)
+            }
+
+            Text(
+                text = titleText,
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            val noticeText = when {
+                permanently || !useRecycleBin -> {
+                    if (count == 1) stringResource(R.string.delete_single_notice_permanent)
+                    else stringResource(R.string.delete_items_notice_permanent, count)
+                }
+                else -> {
+                    if (count == 1) stringResource(R.string.delete_single_notice_recycle)
+                    else stringResource(R.string.delete_items_notice_recycle, count)
+                }
+            }
+
+            Text(
+                text = noticeText,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 8.dp)
+            )
+
+            if (!isOnRemovableStorage && (useRecycleBin || isLarge)) {
+                Spacer(modifier = Modifier.height(16.dp))
+                Surface(
+                    onClick = { permanently = !permanently },
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (permanently) MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.25f)
+                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                    ) {
+                        Checkbox(
+                            checked = permanently,
+                            onCheckedChange = { permanently = it },
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = MaterialTheme.colorScheme.error,
+                                checkmarkColor = MaterialTheme.colorScheme.onError
+                            )
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(R.string.delete_permanently),
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = if (permanently) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (permanently) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(20.dp))
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f),
+                thickness = 0.75.dp
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                    shape = RoundedCornerShape(0.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_cancel),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+
+                VerticalDivider(
+                    modifier = Modifier
+                        .fillMaxHeight(0.6f)
+                        .width(0.75.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
+                )
+
+                TextButton(
+                    onClick = { onConfirm(permanently) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                    shape = RoundedCornerShape(0.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_delete),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+    }
 }
 
 
@@ -3387,18 +3581,15 @@ fun SelectionBottomBar(
                     enabled = viewModel.currentZipFile == null
                 )
                 SelectionBottomBarItem(
-                    icon = Icons.Outlined.Delete,
-                    label = stringResource(R.string.action_delete),
-                    onClick = onDeleteClick,
-                    modifier = Modifier.weight(1f),
-                    enabled = viewModel.currentZipFile == null
-                )
-                SelectionBottomBarItem(
                     icon = Icons.Outlined.ContentCopy,
                     label = stringResource(R.string.action_copy),
                     onClick = {
-                        val isVirtual = currentView == "Category" || currentView == "Recent" || currentView == "Favourites"
+                        val isInsideZip = viewModel.currentZipFile != null
+                        val isVirtual = currentView == "Category" || currentView == "Recent" || currentView == "Favourites" || isInsideZip
                         viewModel.copySelected()
+                        if (isInsideZip) {
+                            viewModel.closeArchive()
+                        }
                         if (isVirtual) {
                             coroutineScope.launch {
                                 kotlinx.coroutines.yield()
@@ -3407,6 +3598,13 @@ fun SelectionBottomBar(
                         }
                     },
                     modifier = Modifier.weight(1f)
+                )
+                SelectionBottomBarItem(
+                    icon = Icons.Outlined.Delete,
+                    label = stringResource(R.string.action_delete),
+                    onClick = onDeleteClick,
+                    modifier = Modifier.weight(1f),
+                    enabled = viewModel.currentZipFile == null
                 )
 
                 var showMoreMenu by remember { mutableStateOf(false) }
@@ -3571,7 +3769,21 @@ fun SelectionBottomBar(
                                                 }
                                             )
                                         }
-                                        if (fileItem.fileType == FileType.ZIP && viewModel.currentZipFile == null) {
+                                        val archiveExts = listOf("apk", "xapk", "apks", "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "jar", "iso")
+                                        val isSingleArchive = (fileItem.fileType == FileType.ZIP || fileItem.fileType == FileType.APK || fileItem.extension.lowercase() in archiveExts) && viewModel.currentZipFile == null
+                                        if (isSingleArchive) {
+                                            if (onOpenArchiveClick != null) {
+                                                HorizontalDivider(modifier = Modifier.padding(horizontal = 12.dp).alpha(0.3f))
+                                                DropdownMenuItem(
+                                                    text = { Text(stringResource(R.string.action_open_as_archive)) },
+                                                    onClick = {
+                                                        onOpenArchiveClick(fileItem)
+                                                        viewModel.exitSelectionMode()
+                                                        showMoreMenu = false
+                                                    },
+                                                    leadingIcon = { Icon(Icons.Default.Archive, null) }
+                                                )
+                                            }
                                             HorizontalDivider(modifier = Modifier.padding(horizontal = 12.dp).alpha(0.3f))
                                             DropdownMenuItem(
                                                 text = { Text(stringResource(R.string.action_extract)) },
@@ -3788,12 +4000,13 @@ fun FileGridItem(
     isHighlighted: Boolean = false,
     viewModel: RoseViewModel? = null
 ) {
+    val shouldAnimateEntrance = !hasAnimatedBefore && index < 12
     val animatedProgress = remember(scrollResetKey, fileItem.file.absolutePath) {
-        Animatable(if (hasAnimatedBefore) 1f else 0f)
+        Animatable(if (shouldAnimateEntrance) 0f else 1f)
     }
     val density = LocalDensity.current
     LaunchedEffect(scrollResetKey, fileItem.file.absolutePath) {
-        if (!hasAnimatedBefore) {
+        if (shouldAnimateEntrance) {
             onAnimationStart()
             val delay = (index % 8 * 12).toLong()
             kotlinx.coroutines.delay(delay)
@@ -3956,6 +4169,7 @@ fun WindowsFileDropdownMenu(
     onOpenWith: (() -> Unit)? = null,
     onOpenLocation: (() -> Unit)? = null,
     onExtract: (() -> Unit)? = null,
+    onOpenArchive: (() -> Unit)? = null,
     offset: androidx.compose.ui.unit.DpOffset = androidx.compose.ui.unit.DpOffset.Zero
 ) {
     val context = LocalContext.current
@@ -4042,6 +4256,30 @@ fun WindowsFileDropdownMenu(
         )
 
         // Stacked Menu Options - Group 1: Navigation & Launch Actions
+        val archiveExts = listOf("zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "apk", "xapk", "apks", "jar", "iso")
+        val isArchiveFile = !fileItem.isDirectory && (
+            fileItem.fileType == FileType.ZIP ||
+            fileItem.fileType == FileType.APK ||
+            fileItem.extension.lowercase() in archiveExts
+        )
+        if (onOpenArchive != null && isArchiveFile && !isVirtual) {
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.action_open_as_archive), style = MaterialTheme.typography.bodyMedium) },
+                onClick = {
+                    onDismissRequest()
+                    onOpenArchive()
+                },
+                leadingIcon = { Icon(Icons.Default.Archive, contentDescription = null, modifier = Modifier.size(19.dp)) },
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                modifier = Modifier.heightIn(min = 38.dp)
+            )
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 1.5.dp),
+                thickness = 0.5.dp,
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+            )
+        }
+
         if (onOpenWith != null && !fileItem.isDirectory) {
             DropdownMenuItem(
                 text = { Text(stringResource(R.string.action_open_with), style = MaterialTheme.typography.bodyMedium) },
@@ -4099,10 +4337,17 @@ fun WindowsFileDropdownMenu(
             )
         }
 
+        val canExtract = onExtract != null && (
+            isVirtual ||
+            fileItem.fileType == FileType.ZIP ||
+            fileItem.fileType == FileType.APK ||
+            fileItem.extension.lowercase() in archiveExts
+        )
+
         val hasMiddleGroup = (!isCloud && !isVirtual && !fileItem.isDirectory && viewModel.currentZipFile == null) ||
                 canSaveOffline ||
                 (fileItem.isDirectory && viewModel.currentZipFile == null && !isVirtual && !viewModel.isFolderInQuickAccess(fileItem.file.absolutePath)) ||
-                ((fileItem.fileType == FileType.ZIP || isVirtual) && !isVirtual && onExtract != null)
+                canExtract
 
         if (hasMiddleGroup) {
             HorizontalDivider(
@@ -4195,12 +4440,12 @@ fun WindowsFileDropdownMenu(
                 }
             }
 
-            if ((fileItem.fileType == FileType.ZIP || isVirtual) && !isVirtual && onExtract != null) {
+            if (canExtract) {
                 DropdownMenuItem(
                     text = { Text(stringResource(R.string.action_extract), style = MaterialTheme.typography.bodyMedium) },
                     onClick = {
                         onDismissRequest()
-                        onExtract()
+                        onExtract?.invoke()
                     },
                     leadingIcon = { Icon(Icons.Outlined.Unarchive, contentDescription = null, modifier = Modifier.size(19.dp)) },
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
@@ -4264,12 +4509,13 @@ fun FileListItem(
     dragSelectState: CheckboxDragSelectState? = null,
     isDividerVisible: Boolean = false
 ) {
+    val shouldAnimateEntrance = !hasAnimatedBefore && index < 12
     val animatedProgress = remember(scrollResetKey, fileItem.file.absolutePath) {
-        Animatable(if (hasAnimatedBefore) 1f else 0f)
+        Animatable(if (shouldAnimateEntrance) 0f else 1f)
     }
     val density = LocalDensity.current
     LaunchedEffect(scrollResetKey, fileItem.file.absolutePath) {
-        if (!hasAnimatedBefore) {
+        if (shouldAnimateEntrance) {
             onAnimationStart()
             val delay = (index % 8 * 12).toLong()
             kotlinx.coroutines.delay(delay)
@@ -4410,7 +4656,8 @@ fun FileListItem(
                             onRenameRequest = onRenameRequest,
                             onOpenWith = onOpenWith,
                             onOpenLocation = onOpenLocation,
-                            onExtract = onExtract
+                            onExtract = onExtract,
+                            onOpenArchive = onOpenArchive
                         )
                     }
                 }
@@ -4602,6 +4849,8 @@ fun FileIcon(
                                         .memoryCacheKey("${uriString}_${fileItem.lastModified}")
                                         .diskCacheKey("${uriString}_${fileItem.lastModified}")
                                         .size(128)
+                                        .allowHardware(true)
+                                        .bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
                                         .crossfade(true)
                                         .apply {
                                             if (fileItem.fileType == FileType.VIDEO) {
@@ -4643,6 +4892,7 @@ fun FileIcon(
                             .diskCacheKey("${fileItem.file.absolutePath}_${fileItem.lastModified}")
                             .size(128)
                             .allowHardware(true)
+                            .bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
                             .apply {
                                 if (fileItem.fileType == FileType.VIDEO) {
                                     decoderFactory(VideoFrameDecoder.Factory())

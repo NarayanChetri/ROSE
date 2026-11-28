@@ -253,7 +253,7 @@ class SettingsManager(context: Context) {
         set(value) = prefs.edit { putStringSet(KEY_LOCKED_STORAGE_PATHS, value) }
 
     var ftpServerAnonymousLogin: Boolean
-        get() = prefs.getBoolean(KEY_FTP_SERVER_ANONYMOUS_LOGIN, true)
+        get() = prefs.getBoolean(KEY_FTP_SERVER_ANONYMOUS_LOGIN, false)
         set(value) = prefs.edit { putBoolean(KEY_FTP_SERVER_ANONYMOUS_LOGIN, value) }
 
     var ftpServerUsername: String
@@ -274,7 +274,7 @@ class SettingsManager(context: Context) {
         set(value) = prefs.edit { putString(KEY_FTP_SERVER_HOME_DIRECTORY, value) }
 
     var ftpServerWritable: Boolean
-        get() = prefs.getBoolean(KEY_FTP_SERVER_WRITABLE, true)
+        get() = prefs.getBoolean(KEY_FTP_SERVER_WRITABLE, false)
         set(value) = prefs.edit { putBoolean(KEY_FTP_SERVER_WRITABLE, value) }
 
     companion object {

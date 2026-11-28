@@ -32,7 +32,10 @@ object SafManager {
 
     fun isSafUri(path: String): Boolean {
         val p = path.replace('\\', '/')
-        return p.startsWith("content://") || p.startsWith("content:/") || p.startsWith("/content:/") || p.contains("content:/")
+        // Only match genuine URI schemes; avoid false-positives on file paths
+        // that happen to contain the substring "content:/" (e.g. a folder
+        // literally named "content:"). Use startsWith only.
+        return p.startsWith("content://") || p.startsWith("/content:/")
     }
 
     fun normalizeSafPath(path: String): String {

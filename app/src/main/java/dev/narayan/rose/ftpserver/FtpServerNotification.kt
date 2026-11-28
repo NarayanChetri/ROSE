@@ -29,10 +29,12 @@ class FtpServerNotification(private val service: Service) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 service.getString(R.string.ftp_server_notification_channel_name),
-                NotificationManager.IMPORTANCE_LOW
+                NotificationManager.IMPORTANCE_DEFAULT
             ).apply {
                 description = service.getString(R.string.ftp_server_notification_channel_description)
                 setShowBadge(false)
+                setSound(null, null)
+                enableVibration(false)
             }
             notificationManager.createNotificationChannel(channel)
         }
@@ -40,32 +42,32 @@ class FtpServerNotification(private val service: Service) {
 
     fun startForeground() {
         val notification = buildNotification()
-        val foregroundServiceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-        } else {
-            0
-        }
-
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 service.startForeground(
                     NOTIFICATION_ID,
                     notification,
-                    foregroundServiceType
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
                 )
             } else {
                 service.startForeground(NOTIFICATION_ID, notification)
             }
         } catch (e: Exception) {
-            e.printStackTrace()
-            service.startForeground(NOTIFICATION_ID, notification)
+            android.util.Log.e("FtpServerNotification", "Failed to start foreground", e)
+            try {
+                service.startForeground(NOTIFICATION_ID, notification)
+            } catch (e2: Exception) {
+                android.util.Log.e("FtpServerNotification", "Fallback startForeground failed", e2)
+            }
         }
     }
 
     fun updateNotification() {
-        notificationManager.notify(NOTIFICATION_ID, buildNotification())
+        try {
+            notificationManager.notify(NOTIFICATION_ID, buildNotification())
+        } catch (e: Exception) {
+            android.util.Log.e("FtpServerNotification", "Failed to update notification", e)
+        }
     }
 
     private fun buildNotification(): Notification {
@@ -97,8 +99,9 @@ class FtpServerNotification(private val service: Service) {
             .setContentText(contentText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(contentPendingIntent)
             .addAction(
                 R.drawable.ic_stop,
@@ -109,7 +112,12 @@ class FtpServerNotification(private val service: Service) {
     }
 
     fun stopForeground() {
-        ServiceCompat.stopForeground(service, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        try {
+            ServiceCompat.stopForeground(service, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            notificationManager.cancel(NOTIFICATION_ID)
+        } catch (e: Exception) {
+            android.util.Log.e("FtpServerNotification", "Failed to stopForeground", e)
+        }
     }
 
     companion object {

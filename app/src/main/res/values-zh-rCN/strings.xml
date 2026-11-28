@@ -37,6 +37,7 @@
     <string name="action_settings">设置</string>
     <string name="action_open">打开</string>
     <string name="action_open_with">打开方式</string>
+    <string name="action_open_as_archive">作为压缩包打开</string>
     <string name="action_open_location">打开所在位置</string>
     <string name="action_select_all">全选</string>
     <string name="action_unselect_all">取消全选</string>

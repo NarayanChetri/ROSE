@@ -116,10 +116,11 @@ fun SaveAsScreen(
 
     BackHandler {
         val isDeviceRoot = viewModel.storageDevices.any { it.path == currentDir.absolutePath } || currentDir == rootDir
+        val parent = currentDir.parentFile
         if (showOptions) {
             onDismiss()
-        } else if (!isDeviceRoot && currentDir.parentFile != null && currentDir.parentFile?.absolutePath != "/storage") {
-            currentDir = currentDir.parentFile!!
+        } else if (!isDeviceRoot && parent != null && parent.absolutePath != "/storage") {
+            currentDir = parent
         } else if (isZip && uris.size == 1) {
             showOptions = true
         } else {

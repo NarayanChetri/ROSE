@@ -1,6 +1,7 @@
 package dev.narayan.rose
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -18,14 +19,19 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Lock
@@ -205,7 +211,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                 // if granted. Gating on `is FileJobType.Download` here, not just
                 // `activeJobs.isNotEmpty()`, is what keeps the primer from popping up on
                 // every delete/copy/paste.
-                val activeJobs by JobManager.activeJobs.collectAsState()
+                val activeJobs by JobManager.activeJobs.collectAsStateWithLifecycle()
                 val hasActiveDownload = activeJobs.values.any { it.type is dev.narayan.rose.filejob.FileJobType.Download }
                 var showNotificationPrimer by remember { mutableStateOf(false) }
                 val coroutineScope = rememberCoroutineScope()
@@ -238,13 +244,24 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                     if (otherJobs.isNotEmpty()) showJobDetailsDialog = true
                 }
 
-                LaunchedEffect(hasActiveDownload) {
-                    if (hasActiveDownload &&
+                val hasActiveTransfer = activeJobs.values.any {
+                    it.type is dev.narayan.rose.filejob.FileJobType.Download ||
+                    it.type is dev.narayan.rose.filejob.FileJobType.Copy ||
+                    it.type is dev.narayan.rose.filejob.FileJobType.Move ||
+                    it.type is dev.narayan.rose.filejob.FileJobType.Extract ||
+                    it.type is dev.narayan.rose.filejob.FileJobType.Compress
+                }
+                val ftpServerState by dev.narayan.rose.ftpserver.FtpServerService.state.collectAsState()
+                val isFtpRunning = ftpServerState == dev.narayan.rose.ftpserver.FtpServerState.RUNNING
+
+                LaunchedEffect(hasActiveTransfer, isFtpRunning, viewModel.notificationRationaleRequested) {
+                    if ((hasActiveTransfer || isFtpRunning || viewModel.notificationRationaleRequested) &&
                         Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                         !viewModel.notificationPrimerShown &&
                         ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                     ) {
                         viewModel.markNotificationPrimerShown()
+                        viewModel.notificationRationaleRequested = false
                         showNotificationPrimer = true
                     }
                 }
@@ -404,8 +421,6 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                     // and Activity re-compositions. Moved outside the permission block to be absolutely stable.
                     val homeListState = androidx.compose.foundation.lazy.rememberLazyListState()
                     val recycleBinListState = androidx.compose.foundation.lazy.rememberLazyListState()
-                    val explorerListState = androidx.compose.foundation.lazy.rememberLazyListState()
-                    val explorerGridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
                     val homePagerState = androidx.compose.foundation.pager.rememberPagerState(
                         initialPage = 1,
                         pageCount = { 2 }
@@ -413,7 +428,19 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                     var isHomeSearching by remember { mutableStateOf(false) }
                     var isRecentSearching by remember { mutableStateOf(false) }
 
-                    if (hasStoragePermission()) {
+                    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+                    var storageGranted by remember { mutableStateOf(hasStoragePermission()) }
+                    DisposableEffect(lifecycleOwner) {
+                        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                                storageGranted = hasStoragePermission()
+                            }
+                        }
+                        lifecycleOwner.lifecycle.addObserver(observer)
+                        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                    }
+
+                    if (storageGranted) {
                         var screen by remember {
                             mutableStateOf<AppScreen>(
                                 if (intent?.getBooleanExtra(FtpServerNotification.EXTRA_OPEN_FTP, false) == true) {
@@ -447,7 +474,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                         LaunchedEffect(pendingArchiveRequest) {
                             val req = pendingArchiveRequest ?: return@LaunchedEffect
                             pendingArchiveRequest = null
-                            openArchiveFromUri(req.uri, req.mimeType) { screen = it }
+                            openArchiveFromUri(req.uri, req.mimeType, currentScreen = screen) { screen = it }
                         }
 
                         // Handle shared files
@@ -712,9 +739,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                                                                 }
                                                             },
                                                             onOpenWithClick = { openFileWith(it) },
-                                                            onShareClick = { fileItems -> shareFiles(fileItems) },
-                                                            listState = explorerListState,
-                                                            gridState = explorerGridState
+                                                            onShareClick = { fileItems -> shareFiles(fileItems) }
                                                         )
                                                     } else {
                                                         HomeScreen(
@@ -726,6 +751,9 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                                                             onOpenPath = { path, fileToHighlight ->
                                                                 viewModel.lastNavigationTimestamp = System.currentTimeMillis()
                                                                 val isFromAllFiles = path == Environment.getExternalStorageDirectory().absolutePath && fileToHighlight == null
+                                                                if (isFromAllFiles) {
+                                                                    viewModel.clearScrollPosition(path)
+                                                                }
                                                                 viewModel.resetFiles()
                                                                 viewModel.loadFiles(path, showLoading = false)
                                                                 screen = AppScreen.Files(
@@ -804,26 +832,20 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                                             isFromAllFiles = currentScreen.isFromAllFiles,
                                             isFromQuickAccess = currentScreen.isFromQuickAccess,
                                             resumePath = currentScreen.resumePath,
+                                            navKey = currentScreen.navKey,
                                             sharedTransitionScope = this@SharedTransitionLayout,
                                             animatedVisibilityScope = this@AnimatedContent,
                                             onExitToHome = {
-                                                if (isOpenedFromExternalIntent && (viewModel.currentZipFile != null || sharedUris == null)) {
-                                                    finish()
+                                                isOpenedFromExternalIntent = false
+                                                val uris = sharedUris
+                                                if (uris != null && screen !is AppScreen.SaveAs) {
+                                                    screen = AppScreen.SaveAs(uris, true)
                                                 } else {
-                                                    viewModel.lastNavigationTimestamp = System.currentTimeMillis()
-                                                    viewModel.resetFiles()
-                                                    viewModel.exitCategoryMode()
-                                                    coroutineScope.launch {
-                                                        homePagerState.scrollToPage(1)
-                                                    }
-                                                    if (sharedUris != null) {
-                                                        screen = AppScreen.SaveAs(sharedUris!!, true)
-                                                    } else {
-                                                        screen = AppScreen.Home
-                                                    }
+                                                    screen = AppScreen.Home
                                                 }
                                             },
                                             onOpenPath = { path, fileToHighlight ->
+                                                isOpenedFromExternalIntent = false
                                                 viewModel.lastNavigationTimestamp = System.currentTimeMillis()
                                                 val isFromAllFiles = path == Environment.getExternalStorageDirectory().absolutePath && fileToHighlight == null
                                                 viewModel.resetFiles()
@@ -842,8 +864,6 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                                             },
                                             onOpenWithClick = { openFileWith(it) },
                                             onShareClick = { fileItems -> shareFiles(fileItems) },
-                                            listState = explorerListState,
-                                            gridState = explorerGridState,
                                             contentWindowInsets = WindowInsets(0, 0, 0, 0)
                                         )
                                         is AppScreen.RecycleBin -> RecycleBinScreen(
@@ -967,42 +987,82 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                                 )
                             }
 
-                            // Fast jobs (Delete/Recycle/Restore): no dialog, no mini bar - just
-                            // a small centered spinner that fades in/out, since they are fast
-                            // enough that the full progress UI would only ever flash.
+                            // Fast jobs (Delete/Recycle/Restore): small clean bottom popup with accurate progress bar
                             androidx.compose.animation.AnimatedVisibility(
                                 visible = fastJobs.isNotEmpty(),
-                                enter = androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(120)),
-                                exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(200)),
-                                modifier = Modifier.align(Alignment.Center)
+                                enter = androidx.compose.animation.slideInVertically(
+                                    initialOffsetY = { it },
+                                    animationSpec = androidx.compose.animation.core.tween(240, easing = androidx.compose.animation.core.FastOutSlowInEasing)
+                                ) + androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(200)),
+                                exit = androidx.compose.animation.slideOutVertically(
+                                    targetOffsetY = { it },
+                                    animationSpec = androidx.compose.animation.core.tween(180, easing = androidx.compose.animation.core.FastOutLinearInEasing)
+                                ) + androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(150)),
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .navigationBarsPadding()
+                                    .padding(horizontal = 20.dp, vertical = 20.dp)
                             ) {
-                                Surface(
-                                    shape = RoundedCornerShape(20.dp),
-                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                    shadowElevation = 8.dp
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
-                                        verticalAlignment = Alignment.CenterVertically
+                                val currentFastJob = fastJobs.firstOrNull()
+                                if (currentFastJob != null) {
+                                    val isRecycle = currentFastJob.type is dev.narayan.rose.filejob.FileJobType.Recycle
+                                    val isRestore = currentFastJob.type is dev.narayan.rose.filejob.FileJobType.Restore
+                                    val titleText = when {
+                                        isRecycle -> stringResource(R.string.job_moving_to_bin_fast)
+                                        isRestore -> stringResource(R.string.job_restoring_fast)
+                                        else -> stringResource(R.string.job_deleting_fast)
+                                    }
+                                    val progress = currentFastJob.progress.coerceIn(0f, 1f)
+                                    val percent = (progress * 100).toInt()
+                                    val total = currentFastJob.totalItems
+                                    val processed = currentFastJob.processedItems
+
+                                    Surface(
+                                        shape = RoundedCornerShape(20.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        shadowElevation = 8.dp,
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)),
+                                        modifier = Modifier.widthIn(max = 380.dp).fillMaxWidth()
                                     ) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(18.dp),
-                                            strokeWidth = 2.5.dp,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
-                                        Spacer(modifier = Modifier.width(12.dp))
-                                        val jobText = when (fastJobs.firstOrNull()?.type) {
-                                            is dev.narayan.rose.filejob.FileJobType.Recycle -> stringResource(R.string.job_moving_to_bin_fast)
-                                            is dev.narayan.rose.filejob.FileJobType.Restore -> stringResource(R.string.job_restoring_fast)
-                                            else -> stringResource(R.string.job_deleting_fast)
+                                        Column(
+                                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Text(
+                                                    text = titleText,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.onSurface
+                                                )
+                                                if (total > 0) {
+                                                    Text(
+                                                        text = if (total > 1) "$processed / $total ($percent%)" else "$percent%",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                            }
+                                            Spacer(modifier = Modifier.height(10.dp))
+                                            LinearProgressIndicator(
+                                                progress = { progress },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(6.dp)
+                                                    .clip(RoundedCornerShape(3.dp)),
+                                                color = if (isRecycle || isRestore) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                                                trackColor = MaterialTheme.colorScheme.surfaceVariant
+                                            )
                                         }
-                                        Text(jobText, style = MaterialTheme.typography.bodyMedium)
                                     }
                                 }
                             }
                         }
                     } else {
-                        PermissionPlaceholder()
+                        PermissionPlaceholder(onRequestPermission = { checkPermissions() })
                     }
                 }
             }
@@ -1024,7 +1084,10 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
 
         when (intent.action) {
             Intent.ACTION_VIEW -> {
-                isOpenedFromExternalIntent = true
+                val isFromRose = intent.getBooleanExtra("EXTRA_FROM_ROSE", false)
+                if (!isFromRose) {
+                    isOpenedFromExternalIntent = true
+                }
                 val uri = intent.data ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
                 val mimeType = intent.type ?: uri?.let { try { contentResolver.getType(it) } catch (e: Exception) { null } }
                 if (uri != null) {
@@ -1110,65 +1173,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         }
     }
 
-    private fun resolveUriToFile(uri: Uri): File? {
-        return try {
-            if (uri.scheme == "file") {
-                val path = uri.path?.let { Uri.decode(it) } ?: return null
-                val file = File(path)
-                if (file.exists() && file.canRead()) file else null
-            } else if (uri.scheme == "content") {
-                // 1. Try DocumentsContract if it's a document uri
-                if (android.provider.DocumentsContract.isDocumentUri(this, uri)) {
-                    val docId = try { android.provider.DocumentsContract.getDocumentId(uri) } catch (e: Exception) { null }
-                    if (docId != null) {
-                        if (docId.startsWith("raw:")) {
-                            val f = File(docId.substringAfter("raw:"))
-                            if (f.exists() && f.canRead()) return f
-                        } else if (docId.startsWith("primary:")) {
-                            val relPath = docId.substringAfter("primary:")
-                            val f = File(Environment.getExternalStorageDirectory(), relPath)
-                            if (f.exists() && f.canRead()) return f
-                        }
-                    }
-                }
-
-                // 2. Query MediaStore DATA column
-                try {
-                    contentResolver.query(uri, arrayOf(android.provider.MediaStore.MediaColumns.DATA), null, null, null)?.use { cursor ->
-                        if (cursor.moveToFirst()) {
-                            val idx = cursor.getColumnIndex(android.provider.MediaStore.MediaColumns.DATA)
-                            if (idx >= 0) {
-                                val dataPath = cursor.getString(idx)
-                                if (!dataPath.isNullOrEmpty()) {
-                                    val f = File(dataPath)
-                                    if (f.exists() && f.canRead()) return f
-                                }
-                            }
-                        }
-                    }
-                } catch (e: Exception) {}
-
-                // 3. Parse decoded uri path for direct storage path or raw:
-                val rawPath = uri.path
-                if (rawPath != null) {
-                    val decoded = Uri.decode(rawPath)
-                    val storageIdx = decoded.indexOf("/storage/")
-                    if (storageIdx >= 0) {
-                        val f = File(decoded.substring(storageIdx))
-                        if (f.exists() && f.canRead()) return f
-                    }
-                    val rawIdx = decoded.indexOf("raw:")
-                    if (rawIdx >= 0) {
-                        val f = File(decoded.substring(rawIdx + 4))
-                        if (f.exists() && f.canRead()) return f
-                    }
-                }
-                null
-            } else null
-        } catch (e: Exception) {
-            null
-        }
-    }
+    private fun resolveUriToFile(uri: Uri): File? = resolveUriToFile(this, uri)
 
     private fun detectArchiveExtensionFromStream(uri: Uri): String? {
         return try {
@@ -1195,11 +1200,22 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         }
     }
 
-    private fun openArchiveFromUri(uri: Uri, mimeType: String?, onNavigate: (AppScreen) -> Unit) {
+    private fun openArchiveFromUri(
+        uri: Uri,
+        mimeType: String?,
+        currentScreen: AppScreen? = null,
+        onNavigate: (AppScreen) -> Unit
+    ) {
         lifecycleScope.launch {
-            viewModel.resetFiles()
             viewModel.isLoading = true
-            onNavigate(AppScreen.Files(startPath = uri.toString(), fromHome = true))
+
+            // Preserve current category/recent/favourites if user was browsing one
+            val currentFilesScreen = currentScreen as? AppScreen.Files
+            val prevCategory = if (viewModel.categoryFilterType != null && viewModel.categoryTitle != null) {
+                viewModel.categoryFilterType!! to viewModel.categoryTitle!!
+            } else currentFilesScreen?.category
+            val prevRecent = currentFilesScreen?.recent ?: false
+            val prevFavourites = currentFilesScreen?.favourites ?: false
 
             val archiveFile: File? = withContext(Dispatchers.IO) {
                 // Try resolving to local file first (zero latency & no cache copy needed)
@@ -1234,14 +1250,6 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                     val sessionDir = File(viewArchivesRoot, "${System.currentTimeMillis()}")
                     sessionDir.mkdirs()
 
-                    // Exclude current sessionDir and active zip parent from cleanup
-                    val currentZipParent = viewModel.currentZipFile?.parent
-                    viewArchivesRoot.listFiles()?.forEach { dir ->
-                        if (dir.isDirectory && dir != sessionDir && dir.absolutePath != currentZipParent) {
-                            runCatching { dir.deleteRecursively() }
-                        }
-                    }
-
                     val tempFile = File(sessionDir, "$sanitizedBase.$effectiveExt")
                     contentResolver.openInputStream(uri)?.use { input ->
                         tempFile.outputStream().use { output -> input.copyTo(output) }
@@ -1256,8 +1264,15 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
 
             if (archiveFile != null && archiveFile.exists()) {
                 viewModel.currentZipSourcePath = uri.toString()
-                onNavigate(AppScreen.Files(startPath = archiveFile.absolutePath, fromHome = true))
                 viewModel.openArchive(archiveFile)
+                onNavigate(AppScreen.Files(
+                    startPath = archiveFile.absolutePath,
+                    category = prevCategory,
+                    recent = prevRecent,
+                    favourites = prevFavourites,
+                    fromHome = true,
+                    navKey = System.currentTimeMillis()
+                ))
             } else {
                 viewModel.isLoading = false
                 Toast.makeText(
@@ -1589,6 +1604,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                     setDataAndType(uri, "application/vnd.android.package-archive")
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    putExtra("EXTRA_FROM_ROSE", true)
                 }
             }
 
@@ -1625,6 +1641,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            intent.putExtra("EXTRA_FROM_ROSE", true)
 
             return intent
         } catch (e: Exception) {
@@ -1745,7 +1762,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             type = when (extension) {
                 "mp4", "mkv", "avi", "mov" -> "video/*"
                 "mp3", "wav", "ogg", "flac" -> "audio/*"
-                "jpg", "jpeg", "png", "gif", "webp" -> "image/*"
+                "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "avif", "avifs" -> "image/*"
                 "pdf" -> "application/pdf"
                 else -> "*/*"
             }
@@ -1798,6 +1815,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
 
     override fun onStart() {
         super.onStart()
+        viewModel.onAppForegrounded()
         val filter = android.content.IntentFilter().apply {
             addAction(Intent.ACTION_MEDIA_MOUNTED)
             addAction(Intent.ACTION_MEDIA_REMOVED)
@@ -1832,16 +1850,22 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
 
     override fun onStop() {
         super.onStop()
+        viewModel.onAppBackgrounded()
         try { unregisterReceiver(storageReceiver) } catch (e: IllegalArgumentException) { /* already unregistered */ }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        CacheCleaner.cleanStaleTemporaryOpenFiles(this, maxAgeMs = 15 * 60 * 1000L)
-        CacheCleaner.cleanStaleShareFiles(this, maxAgeMs = 15 * 60 * 1000L)
-        CacheCleaner.cleanViewArchives(this)
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+            CacheCleaner.cleanStaleTemporaryOpenFiles(this@MainActivity, maxAgeMs = 15 * 60 * 1000L)
+            CacheCleaner.cleanStaleShareFiles(this@MainActivity, maxAgeMs = 15 * 60 * 1000L)
+            CacheCleaner.cleanViewArchives(this@MainActivity)
+        }
         Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
         Shizuku.removeBinderReceivedListener(shizukuBinderListener)
+        if (isFinishing) {
+            dev.narayan.rose.ftpserver.FtpServerService.stop(this)
+        }
     }
 
 
@@ -1883,15 +1907,180 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             }
         }
     }
+
+    companion object {
+        fun resolveUriToFile(context: Context, uri: Uri): File? {
+            return try {
+                if (uri.scheme == "file") {
+                    val path = uri.path?.let { Uri.decode(it) } ?: return null
+                    val file = File(path)
+                    if (file.exists() && file.canRead()) file else null
+                } else if (uri.scheme == "content") {
+                    // 1. Check if it's ROSE's own FileProvider
+                    if (uri.authority == "${context.packageName}.provider") {
+                        val path = uri.path
+                        if (path != null) {
+                            val decodedPath = Uri.decode(path)
+                            val file = when {
+                                decodedPath.startsWith("/external/") ->
+                                    File(Environment.getExternalStorageDirectory(), decodedPath.removePrefix("/external/"))
+                                decodedPath.startsWith("/external_files/") ->
+                                    File(context.getExternalFilesDir(null), decodedPath.removePrefix("/external_files/"))
+                                decodedPath.startsWith("/external_cache/") ->
+                                    File(context.externalCacheDir, decodedPath.removePrefix("/external_cache/"))
+                                decodedPath.startsWith("/files/") ->
+                                    File(context.filesDir, decodedPath.removePrefix("/files/"))
+                                decodedPath.startsWith("/cache/") ->
+                                    File(context.cacheDir, decodedPath.removePrefix("/cache/"))
+                                else -> null
+                            }
+                            if (file != null && file.exists() && file.canRead()) return file
+                        }
+                    }
+
+                    // 2. Check if it's ROSE's RestrictedFileProvider
+                    if (uri.authority == RestrictedFileProvider.getAuthority(context)) {
+                        val segments = uri.pathSegments
+                        if (segments.size >= 2 && segments[0] == "file") {
+                            val decodedPath = RestrictedFileProvider.decodePath(segments[1])
+                            val file = File(decodedPath)
+                            if (file.exists() && file.canRead()) return file
+                        }
+                    }
+
+                    // 3. Try DocumentsContract if it's a document uri
+                    if (android.provider.DocumentsContract.isDocumentUri(context, uri)) {
+                        val docId = try { android.provider.DocumentsContract.getDocumentId(uri) } catch (e: Exception) { null }
+                        if (docId != null) {
+                            if (docId.startsWith("raw:")) {
+                                val f = File(docId.substringAfter("raw:"))
+                                if (f.exists() && f.canRead()) return f
+                            } else if (docId.startsWith("primary:")) {
+                                val relPath = docId.substringAfter("primary:")
+                                val f = File(Environment.getExternalStorageDirectory(), relPath)
+                                if (f.exists() && f.canRead()) return f
+                            }
+                        }
+                    }
+
+                    // 4. Query MediaStore DATA column
+                    try {
+                        context.contentResolver.query(uri, arrayOf(android.provider.MediaStore.MediaColumns.DATA), null, null, null)?.use { cursor ->
+                            if (cursor.moveToFirst()) {
+                                val idx = cursor.getColumnIndex(android.provider.MediaStore.MediaColumns.DATA)
+                                if (idx >= 0) {
+                                    val dataPath = cursor.getString(idx)
+                                    if (!dataPath.isNullOrEmpty()) {
+                                        val f = File(dataPath)
+                                        if (f.exists() && f.canRead()) return f
+                                    }
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {}
+
+                    // 5. Parse decoded uri path for direct storage path or raw:
+                    val rawPath = uri.path
+                    if (rawPath != null) {
+                        val decoded = Uri.decode(rawPath)
+                        val storageIdx = decoded.indexOf("/storage/")
+                        if (storageIdx >= 0) {
+                            val f = File(decoded.substring(storageIdx))
+                            if (f.exists() && f.canRead()) return f
+                        }
+                        val rawIdx = decoded.indexOf("raw:")
+                        if (rawIdx >= 0) {
+                            val f = File(decoded.substring(rawIdx + 4))
+                            if (f.exists() && f.canRead()) return f
+                        }
+                        if (decoded.startsWith("/root/")) {
+                            val f = File(decoded.removePrefix("/root"))
+                            if (f.exists() && f.canRead()) return f
+                        }
+                    }
+                    null
+                } else null
+            } catch (e: Exception) {
+                null
+            }
+        }
+    }
 }
 
 @Composable
-fun PermissionPlaceholder() {
+fun PermissionPlaceholder(onRequestPermission: () -> Unit) {
     Box(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .padding(28.dp),
         contentAlignment = Alignment.Center
     ) {
-        Text(stringResource(R.string.permission_placeholder_waiting))
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+            modifier = Modifier.widthIn(max = 380.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(92.dp)
+                    .background(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                        shape = RoundedCornerShape(28.dp)
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Folder,
+                    contentDescription = null,
+                    modifier = Modifier.size(46.dp),
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            Spacer(modifier = Modifier.height(24.dp))
+
+            Text(
+                text = stringResource(R.string.storage_permission_required_title),
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onBackground,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Text(
+                text = stringResource(R.string.storage_permission_required_desc),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                lineHeight = 22.sp
+            )
+
+            Spacer(modifier = Modifier.height(28.dp))
+
+            Button(
+                onClick = onRequestPermission,
+                shape = RoundedCornerShape(16.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Lock,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = stringResource(R.string.action_grant_permission),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
     }
 }
 
@@ -1906,7 +2095,8 @@ private sealed class AppScreen {
         val highlightFile: FileItem? = null,
         val isFromAllFiles: Boolean = false,
         val isFromQuickAccess: Boolean = false,
-        val resumePath: String? = null
+        val resumePath: String? = null,
+        val navKey: Long = 0L
     ) : AppScreen()
     data class SaveAs(
         val uris: List<Uri>,

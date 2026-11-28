@@ -29,10 +29,15 @@ object RestrictedThumbnailLoader {
     private const val TAG = "RestrictedThumbLoader"
     private const val TARGET_SIZE = 160
 
-    // In-memory LRU cache: 80 items ~ 4-6 MB max in RGB_565
-    private val memoryCache = object : LruCache<String, Bitmap>(80) {
+    // In-memory LRU cache scaled to available memory (e.g. 8-32 MB for RGB_565 thumbnails)
+    private val maxCacheSizeKb: Int = run {
+        val maxMem = (Runtime.getRuntime().maxMemory() / 1024).toInt()
+        (maxMem / 8).coerceIn(4096, 32768)
+    }
+
+    private val memoryCache = object : LruCache<String, Bitmap>(maxCacheSizeKb) {
         override fun sizeOf(key: String, value: Bitmap): Int {
-            return value.byteCount / 1024 // in KB
+            return (value.byteCount / 1024).coerceAtLeast(1) // in KB
         }
     }
 
@@ -70,11 +75,15 @@ object RestrictedThumbnailLoader {
             } catch (e: Throwable) {}
         }
 
-        // Priority 1: SAF input stream if permission is present
+        // Priority 1: SAF input stream or descriptor if permission is present
         if (SafManager.hasPermission(context, path)) {
             val uri = SafManager.getContentUri(context, path)
             if (uri != null) {
                 try {
+                    context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                        val sampled = decodeSampledBitmapFromFd(pfd.fileDescriptor, TARGET_SIZE, TARGET_SIZE)
+                        if (sampled != null) return sampled
+                    }
                     context.contentResolver.openInputStream(uri)?.use { stream ->
                         val bytes = stream.readBytes()
                         val sampled = decodeSampledBitmapFromByteArray(bytes, TARGET_SIZE, TARGET_SIZE)
@@ -259,8 +268,29 @@ object RestrictedThumbnailLoader {
             options.inJustDecodeBounds = false
             options.inPreferredConfig = Bitmap.Config.RGB_565
 
-            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
-            scaleBitmap(decoded, reqWidth, reqHeight)
+            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+            if (decoded != null) {
+                scaleBitmap(decoded, reqWidth, reqHeight)
+            } else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                try {
+                    val source = android.graphics.ImageDecoder.createSource(java.nio.ByteBuffer.wrap(bytes))
+                    val imageDecoderBitmap = android.graphics.ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                        decoder.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+                        val sample = calculateInSampleSize(
+                            BitmapFactory.Options().apply {
+                                outWidth = info.size.width
+                                outHeight = info.size.height
+                            },
+                            reqWidth,
+                            reqHeight
+                        )
+                        decoder.setTargetSampleSize(sample)
+                    }
+                    scaleBitmap(imageDecoderBitmap, reqWidth, reqHeight)
+                } catch (t: Throwable) {
+                    null
+                }
+            } else null
         } catch (e: Throwable) {
             null
         }
