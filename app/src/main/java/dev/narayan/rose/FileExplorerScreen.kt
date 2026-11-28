@@ -4337,8 +4337,7 @@ fun WindowsFileDropdownMenu(
             )
         }
 
-        val canExtract = onExtract != null && (
-            isVirtual ||
+        val canExtract = onExtract != null && !isVirtual && viewModel.currentZipFile == null && (
             fileItem.fileType == FileType.ZIP ||
             fileItem.fileType == FileType.APK ||
             fileItem.extension.lowercase() in archiveExts

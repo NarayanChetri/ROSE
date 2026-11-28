@@ -103,6 +103,14 @@ If this happens:
 1. Tap **More details** or **Advanced**.
 2. Tap **Install anyway**.
 
+### Verify APK Signature (SHA-256)
+
+Official releases are signed with the following certificate SHA-256 fingerprint:
+
+```text
+5B:28:8A:23:51:48:06:1C:FD:F4:54:7D:0B:59:5B:33:A6:0B:96:D5:F7:A8:73:87:7C:56:94:0F:FC:CE:FD:BA
+```
+
 ---
 
 ## 🤝 Contributing
