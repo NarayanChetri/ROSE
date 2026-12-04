@@ -1529,11 +1529,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                             }
                         }
                     } else if (item.file.isFile) {
-                        uris.add(FileProvider.getUriForFile(
-                            this@MainActivity,
-                            "${applicationContext.packageName}.provider",
-                            item.file
-                        ))
+                        uris.add(getShareableUri(item.file))
                     } else {
                         folderFound = true
                     }
@@ -1568,6 +1564,25 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     }
 
     private var lastFileOpenTimestamp = 0L
+
+    private fun getShareableUri(file: File): Uri {
+        val path = file.absolutePath
+        if (!file.canRead() && SafManager.hasPermission(this, path)) {
+            SafManager.getContentUri(this, path)?.let { return it }
+        }
+        return try {
+            FileProvider.getUriForFile(
+                this,
+                "${applicationContext.packageName}.provider",
+                file
+            )
+        } catch (e: IllegalArgumentException) {
+            if (SafManager.hasPermission(this, path)) {
+                SafManager.getContentUri(this, path)?.let { return it }
+            }
+            RestrictedFileProvider.getUriForFile(this, file)
+        }
+    }
 
     private fun openFileWith(fileItem: FileItem) {
         val now = System.currentTimeMillis()
@@ -1668,11 +1683,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                     }
                 }
             } else {
-                FileProvider.getUriForFile(
-                    this,
-                    "${applicationContext.packageName}.provider",
-                    file
-                )
+                getShareableUri(file)
             }
 
             if (fileItem.fileType == FileType.APK) {
