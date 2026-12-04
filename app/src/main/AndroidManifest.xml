@@ -53,7 +53,7 @@
             android:name=".ftpserver.FtpServerService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="specialUse|dataSync">
+            android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Allows serving files from device storage over FTP to PC and other devices on local network." />
@@ -113,7 +113,40 @@
                 <data android:mimeType="application/x-apk" />
                 <data android:mimeType="application/java-archive" />
                 <data android:mimeType="application/x-iso9660-image" />
+            </intent-filter>
+
+            <intent-filter android:label="Archive Viewer">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="file" />
+                <data android:scheme="content" />
+                <data android:host="*" />
                 <data android:mimeType="application/octet-stream" />
+                <data android:pathPattern=".*\\.apk" />
+                <data android:pathPattern=".*\\.APK" />
+                <data android:pathPattern=".*\\.xapk" />
+                <data android:pathPattern=".*\\.XAPK" />
+                <data android:pathPattern=".*\\.apks" />
+                <data android:pathPattern=".*\\.APKS" />
+                <data android:pathPattern=".*\\.zip" />
+                <data android:pathPattern=".*\\.ZIP" />
+                <data android:pathPattern=".*\\.rar" />
+                <data android:pathPattern=".*\\.RAR" />
+                <data android:pathPattern=".*\\.7z" />
+                <data android:pathPattern=".*\\.7Z" />
+                <data android:pathPattern=".*\\.tar" />
+                <data android:pathPattern=".*\\.TAR" />
+                <data android:pathPattern=".*\\.gz" />
+                <data android:pathPattern=".*\\.GZ" />
+                <data android:pathPattern=".*\\.tgz" />
+                <data android:pathPattern=".*\\.TGZ" />
+                <data android:pathPattern=".*\\.bz2" />
+                <data android:pathPattern=".*\\.BZ2" />
+                <data android:pathPattern=".*\\.xz" />
+                <data android:pathPattern=".*\\.XZ" />
+                <data android:pathPattern=".*\\.iso" />
+                <data android:pathPattern=".*\\.ISO" />
             </intent-filter>
 
             <intent-filter android:label="Archive Viewer">

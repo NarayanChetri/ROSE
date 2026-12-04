@@ -70,6 +70,16 @@ fun FtpServerScreen(
     var showUsernameDialog by remember { mutableStateOf(false) }
     var showPasswordDialog by remember { mutableStateOf(false) }
     var showFolderPickerDialog by remember { mutableStateOf(false) }
+    var pendingInsecureAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    fun startFtpServerWithNotificationCheck() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            viewModel.notificationRationaleRequested = true
+        }
+        FtpServerService.start(context)
+    }
 
     val isRunning = ftpState == FtpServerState.RUNNING || ftpState == FtpServerState.STARTING
     val isBusy = ftpState == FtpServerState.STARTING || ftpState == FtpServerState.STOPPING
@@ -199,12 +209,11 @@ fun FtpServerScreen(
                             checked = isRunning,
                             onCheckedChange = { shouldStart ->
                                 if (shouldStart) {
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                                        androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
-                                    ) {
-                                        viewModel.notificationRationaleRequested = true
+                                    if (anonymousLogin && writable) {
+                                        pendingInsecureAction = { startFtpServerWithNotificationCheck() }
+                                    } else {
+                                        startFtpServerWithNotificationCheck()
                                     }
-                                    FtpServerService.start(context)
                                 } else {
                                     FtpServerService.stop(context)
                                 }
@@ -387,9 +396,16 @@ fun FtpServerScreen(
                             checked = anonymousLogin,
                             enabled = !isRunning,
                             onCheckedChange = { checked ->
-                                anonymousLogin = checked
-                                settings.ftpServerAnonymousLogin = checked
-                                currentUrl = FtpServerUrl.getUrl(context, settings)
+                                val apply = {
+                                    anonymousLogin = checked
+                                    settings.ftpServerAnonymousLogin = checked
+                                    currentUrl = FtpServerUrl.getUrl(context, settings)
+                                }
+                                if (checked && writable) {
+                                    pendingInsecureAction = apply
+                                } else {
+                                    apply()
+                                }
                             }
                         )
 
@@ -428,10 +444,16 @@ fun FtpServerScreen(
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
 
                         // Root Folder
+                        val downloadsPath = remember { SettingsManager.defaultFtpHomeDirectory() }
+                        val internalRootPath = remember { Environment.getExternalStorageDirectory().absolutePath }
                         FtpSettingClickableRow(
                             icon = Icons.Outlined.FolderOpen,
                             title = stringResource(R.string.ftp_server_home_directory_title),
-                            value = if (homeDirectory == Environment.getExternalStorageDirectory().absolutePath) "Internal Storage" else homeDirectory,
+                            value = when (homeDirectory) {
+                                downloadsPath -> "Downloads"
+                                internalRootPath -> "Internal Storage"
+                                else -> homeDirectory
+                            },
                             enabled = !isRunning,
                             onClick = { showFolderPickerDialog = true }
                         )
@@ -446,8 +468,15 @@ fun FtpServerScreen(
                             checked = writable,
                             enabled = !isRunning,
                             onCheckedChange = { checked ->
-                                writable = checked
-                                settings.ftpServerWritable = checked
+                                val apply = {
+                                    writable = checked
+                                    settings.ftpServerWritable = checked
+                                }
+                                if (checked && anonymousLogin) {
+                                    pendingInsecureAction = apply
+                                } else {
+                                    apply()
+                                }
                             }
                         )
                     }
@@ -696,6 +725,17 @@ fun FtpServerScreen(
                     Spacer(modifier = Modifier.height(4.dp))
                     Button(
                         onClick = {
+                            val downloadsPath = SettingsManager.defaultFtpHomeDirectory()
+                            homeDirectory = downloadsPath
+                            settings.ftpServerHomeDirectory = downloadsPath
+                            showFolderPickerDialog = false
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Downloads (Recommended)")
+                    }
+                    OutlinedButton(
+                        onClick = {
                             val defaultPath = Environment.getExternalStorageDirectory().absolutePath
                             homeDirectory = defaultPath
                             settings.ftpServerHomeDirectory = defaultPath
@@ -703,13 +743,51 @@ fun FtpServerScreen(
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Reset to Internal Storage")
+                        Text("Internal Storage")
                     }
                 }
             },
             confirmButton = {
                 TextButton(onClick = { showFolderPickerDialog = false }) {
                     Text(stringResource(R.string.action_close))
+                }
+            }
+        )
+    }
+
+    pendingInsecureAction?.let { action ->
+        AlertDialog(
+            onDismissRequest = { pendingInsecureAction = null },
+            icon = {
+                Icon(
+                    Icons.Default.Warning,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = { Text(stringResource(R.string.ftp_server_insecure_combo_title)) },
+            text = {
+                Text(
+                    stringResource(
+                        R.string.ftp_server_insecure_combo_message,
+                        homeDirectory
+                    )
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingInsecureAction = null
+                        action()
+                    },
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text(stringResource(R.string.ftp_server_allow_anyway))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingInsecureAction = null }) {
+                    Text(stringResource(R.string.action_cancel))
                 }
             }
         )

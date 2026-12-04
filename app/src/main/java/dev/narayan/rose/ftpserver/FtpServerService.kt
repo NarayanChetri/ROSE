@@ -1,11 +1,11 @@
 package dev.narayan.rose.ftpserver
 
 import android.app.Service
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -38,11 +38,26 @@ class FtpServerService : Service() {
     @Volatile
     private var activeStopThread: Thread? = null
 
-    private val connectivityReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (_state.value == FtpServerState.RUNNING) {
-                notification.updateNotification()
+    private var connectivityManager: ConnectivityManager? = null
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        private fun refreshNotification() {
+            mainHandler.post {
+                if (_state.value == FtpServerState.RUNNING) {
+                    notification.updateNotification()
+                }
             }
+        }
+
+        override fun onAvailable(network: Network) {
+            refreshNotification()
+        }
+
+        override fun onLost(network: Network) {
+            refreshNotification()
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            refreshNotification()
         }
     }
 
@@ -52,8 +67,12 @@ class FtpServerService : Service() {
         notification = FtpServerNotification(this)
         settings = SettingsManager(this)
 
-        @Suppress("DEPRECATION")
-        registerReceiver(connectivityReceiver, IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION))
+        connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        try {
+            connectivityManager?.registerDefaultNetworkCallback(networkCallback)
+        } catch (_: Exception) {
+            // Best-effort network change monitoring
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -72,13 +91,23 @@ class FtpServerService : Service() {
         stopSelf()
     }
 
+    override fun onTimeout(startId: Int) {
+        executeStop()
+        stopSelf(startId)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        executeStop()
+        stopSelf(startId)
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
         super.onDestroy()
         try {
-            unregisterReceiver(connectivityReceiver)
-        } catch (e: Exception) {
+            connectivityManager?.unregisterNetworkCallback(networkCallback)
+        } catch (_: Exception) {
             // ignore
         }
         executeStop()

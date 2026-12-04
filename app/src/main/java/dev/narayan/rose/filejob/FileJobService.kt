@@ -452,5 +452,27 @@ class FileJobService : Service() {
         }
     }
 
+    override fun onTimeout(startId: Int) {
+        handleForegroundTimeout(startId)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        handleForegroundTimeout(startId)
+    }
+
+    private fun handleForegroundTimeout(startId: Int) {
+        JobManager.activeJobs.value.keys.toList().forEach { jobId ->
+            JobManager.cancelJob(jobId)
+        }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        notificationIds.values.toList().forEach { id ->
+            runCatching { nm.cancel(id) }
+        }
+        notificationIds.clear()
+        lastNotifUpdateMap.clear()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf(startId)
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 }

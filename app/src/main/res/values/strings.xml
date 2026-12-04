@@ -590,4 +590,10 @@
     <string name="ftp_server_how_to_connect_mac">macOS: In Finder, press Cmd+K, paste the FTP address, and click Connect.</string>
     <string name="ftp_server_how_to_connect_linux">Linux: Open Files (Nautilus) → Other Locations → Connect to Server.</string>
     <string name="ftp_server_how_to_connect_note">Ensure both your phone and PC are connected to the same Wi-Fi network or Mobile Hotspot.</string>
+    <string name="ftp_server_insecure_combo_title">Unauthenticated write access</string>
+    <string name="ftp_server_insecure_combo_message">Anonymous login with write access lets any device on the same Wi-Fi network read, modify, and delete files in \"%1$s\" without a password over unencrypted FTP. Continue?</string>
+    <string name="ftp_server_allow_anyway">Allow anyway</string>
+    <string name="doc_load_remote_images">Load remote images</string>
+    <string name="doc_remote_image_blocked">Remote image blocked for privacy</string>
+    <string name="doc_tap_to_load_remote_images">Tap to load remote image</string>
 </resources>

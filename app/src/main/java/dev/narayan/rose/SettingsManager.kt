@@ -261,16 +261,48 @@ class SettingsManager(context: Context) {
         set(value) = prefs.edit { putString(KEY_FTP_SERVER_USERNAME, value) }
 
     var ftpServerPassword: String
-        get() = prefs.getString(KEY_FTP_SERVER_PASSWORD, "") ?: ""
-        set(value) = prefs.edit { putString(KEY_FTP_SERVER_PASSWORD, value) }
+        get() {
+            val encrypted = prefs.getString(KEY_FTP_SERVER_PASSWORD_ENC, null)
+            if (encrypted != null) {
+                return SecureCredentialStore.decrypt(encrypted) ?: ""
+            }
+            val legacyPlaintext = prefs.getString(KEY_FTP_SERVER_PASSWORD, null) ?: return ""
+            if (legacyPlaintext.isNotEmpty()) {
+                val newlyEncrypted = SecureCredentialStore.encrypt(legacyPlaintext)
+                if (newlyEncrypted != null) {
+                    prefs.edit {
+                        putString(KEY_FTP_SERVER_PASSWORD_ENC, newlyEncrypted)
+                        remove(KEY_FTP_SERVER_PASSWORD)
+                    }
+                }
+            } else {
+                prefs.edit { remove(KEY_FTP_SERVER_PASSWORD) }
+            }
+            return legacyPlaintext
+        }
+        set(value) {
+            prefs.edit {
+                remove(KEY_FTP_SERVER_PASSWORD)
+                if (value.isEmpty()) {
+                    remove(KEY_FTP_SERVER_PASSWORD_ENC)
+                } else {
+                    val encrypted = SecureCredentialStore.encrypt(value)
+                    if (encrypted != null) {
+                        putString(KEY_FTP_SERVER_PASSWORD_ENC, encrypted)
+                    }
+                }
+            }
+        }
 
     var ftpServerPort: Int
         get() = prefs.getInt(KEY_FTP_SERVER_PORT, 2121)
         set(value) = prefs.edit { putInt(KEY_FTP_SERVER_PORT, value) }
 
     var ftpServerHomeDirectory: String
-        get() = prefs.getString(KEY_FTP_SERVER_HOME_DIRECTORY, android.os.Environment.getExternalStorageDirectory().absolutePath)
-            ?: android.os.Environment.getExternalStorageDirectory().absolutePath
+        get() {
+            val defaultDir = defaultFtpHomeDirectory()
+            return prefs.getString(KEY_FTP_SERVER_HOME_DIRECTORY, defaultDir) ?: defaultDir
+        }
         set(value) = prefs.edit { putString(KEY_FTP_SERVER_HOME_DIRECTORY, value) }
 
     var ftpServerWritable: Boolean
@@ -319,9 +351,16 @@ class SettingsManager(context: Context) {
         private const val KEY_FTP_SERVER_ANONYMOUS_LOGIN = "ftp_server_anonymous_login"
         private const val KEY_FTP_SERVER_USERNAME = "ftp_server_username"
         private const val KEY_FTP_SERVER_PASSWORD = "ftp_server_password"
+        private const val KEY_FTP_SERVER_PASSWORD_ENC = "ftp_server_password_enc"
         private const val KEY_FTP_SERVER_PORT = "ftp_server_port"
         private const val KEY_FTP_SERVER_HOME_DIRECTORY = "ftp_server_home_directory"
         private const val KEY_FTP_SERVER_WRITABLE = "ftp_server_writable"
         private const val QUICK_ACCESS_DELIMITER = "|::|"
+
+        fun defaultFtpHomeDirectory(): String {
+            return android.os.Environment.getExternalStoragePublicDirectory(
+                android.os.Environment.DIRECTORY_DOWNLOADS
+            )?.absolutePath ?: android.os.Environment.getExternalStorageDirectory().absolutePath
+        }
     }
 }
