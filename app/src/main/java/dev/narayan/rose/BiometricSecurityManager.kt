@@ -12,7 +12,7 @@ object BiometricSecurityManager {
         return try {
             val biometricManager = BiometricManager.from(context)
             // Include DEVICE_CREDENTIAL so users who have a PIN but no fingerprint/face
-            // can still use the app lock feature.
+            // can still use the per-folder fingerprint lock feature.
             val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
                     BiometricManager.Authenticators.BIOMETRIC_WEAK or
                     BiometricManager.Authenticators.DEVICE_CREDENTIAL

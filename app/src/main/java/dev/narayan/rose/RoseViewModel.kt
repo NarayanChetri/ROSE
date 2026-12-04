@@ -1115,6 +1115,7 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
     // show. This counter only needs to protect silentRefresh from an older
     // silentRefresh; it has no business invalidating loadFiles or vice versa.
     private var silentRefreshGeneration = 0
+    private var lastSilentFolderSizeRefreshTime = 0L
     private var categoryGeneration = 0
     internal fun getItemCount(file: File, showHiddenFiles: Boolean): Int? {
         if (!file.isDirectory) return null
@@ -1181,7 +1182,31 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
         silentRefreshJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 val directory = File(path)
-                if (!directory.exists() || !directory.isDirectory) return@launch
+                if (!directory.exists() || !directory.isDirectory) {
+                    if (SafManager.isRestrictedPath(path) || SafManager.isSafUri(path) || (useRoot && RootManager.isRootPath(path))) {
+                        return@launch
+                    }
+                    var parent = directory.parentFile
+                    while (parent != null && (!parent.exists() || !parent.isDirectory || (!useRoot && parent.absolutePath == "/storage"))) {
+                        parent = parent.parentFile
+                    }
+                    val targetDir = if (parent != null && parent.exists() && parent.isDirectory && (useRoot || parent.absolutePath != "/storage")) {
+                        parent
+                    } else {
+                        Environment.getExternalStorageDirectory()
+                    }
+                    withContext(Dispatchers.Main) {
+                        if (requestGeneration == silentRefreshGeneration &&
+                            currentPath == path &&
+                            currentZipFile == null &&
+                            categoryFilterType == null &&
+                            System.currentTimeMillis() >= suppressSilentRefreshUntil
+                        ) {
+                            navigateTo(targetDir, isActuallyDirectory = true)
+                        }
+                    }
+                    return@launch
+                }
 
                 val rawFiles = directory.listFiles() ?: return@launch
                 val filteredFiles = if (!showHiddenFiles) {
@@ -1197,7 +1222,33 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
 
-                val sizedFileList = if (sortBy == SortBy.SIZE || showFolderSize) withFolderSizes(fileList) else fileList
+                val sizedFileList = if (sortBy == SortBy.SIZE || showFolderSize) {
+                    val existingSizes = files.asSequence()
+                        .filter { it.isDirectory }
+                        .associate { it.file.absolutePath to it.size }
+                    val now = System.currentTimeMillis()
+                    val hasStaleDir = fileList.any { item ->
+                        item.isDirectory && run {
+                            val cached = folderSizeCache.get(item.file.absolutePath)
+                            cached == null || cached.first != item.file.lastModified()
+                        }
+                    }
+                    if (hasStaleDir && now - lastSilentFolderSizeRefreshTime >= 10_000L) {
+                        lastSilentFolderSizeRefreshTime = now
+                        withFolderSizes(fileList)
+                    } else {
+                        fileList.map { item ->
+                            if (!item.isDirectory) item
+                            else {
+                                val cached = folderSizeCache.get(item.file.absolutePath)
+                                val size = cached?.second ?: existingSizes[item.file.absolutePath] ?: 0L
+                                item.copy(size = size)
+                            }
+                        }
+                    }
+                } else {
+                    fileList
+                }
                 val sorted = sortFileList(sizedFileList)
 
                 withContext(Dispatchers.Main) {
@@ -1579,9 +1630,10 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
         settings.foldersFirst = enabled
         pathScrollPositions.clear()
         invalidateDirectoryCache()
-        if (categoryFilterType != null) {
+        val activeCategory = categoryFilterType
+        if (activeCategory != null) {
             categoryFiles = sortFileList(categoryFiles)
-            categoryCache[categoryFilterType!! to categoryBucketId] = categoryFiles
+            categoryCache[activeCategory to categoryBucketId] = categoryFiles
         } else if (currentZipFile != null) {
             files = sortFileList(files)
         } else if (currentPath.isNotEmpty()) {
@@ -1704,9 +1756,10 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
 
         // If we're in a virtual view (Category or Zip), we don't reload from currentPath
         // but instead just re-sort the existing lists.
-        if (categoryFilterType != null) {
+        val activeCategory = categoryFilterType
+        if (activeCategory != null) {
             categoryFiles = sortFileList(categoryFiles)
-            categoryCache[categoryFilterType!! to categoryBucketId] = categoryFiles
+            categoryCache[activeCategory to categoryBucketId] = categoryFiles
         } else if (currentZipFile != null) {
             files = sortFileList(files)
         } else if (currentPath.isEmpty()) {
@@ -3580,27 +3633,27 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
 
                         if (!isSocialExcluded) {
                             if (mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE || ext in imageExts) {
-                                counts[FileType.IMAGE] = counts[FileType.IMAGE]!! + 1
+                                counts.merge(FileType.IMAGE, 1, Int::plus)
                             }
                             if (mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO || ext in videoExts) {
-                                counts[FileType.VIDEO] = counts[FileType.VIDEO]!! + 1
+                                counts.merge(FileType.VIDEO, 1, Int::plus)
                             }
                             if (mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO || ext in audioExts) {
-                                counts[FileType.AUDIO] = counts[FileType.AUDIO]!! + 1
+                                counts.merge(FileType.AUDIO, 1, Int::plus)
                             }
                         }
 
                         if (mimeType.equals("application/pdf", ignoreCase = true) || ext == "pdf") {
-                            counts[FileType.PDF] = counts[FileType.PDF]!! + 1
+                            counts.merge(FileType.PDF, 1, Int::plus)
                         }
                         if (mimeType.equals("application/vnd.android.package-archive", ignoreCase = true) || ext == "apk") {
-                            counts[FileType.APK] = counts[FileType.APK]!! + 1
+                            counts.merge(FileType.APK, 1, Int::plus)
                         }
                         if (ext in zipExts) {
-                            counts[FileType.ZIP] = counts[FileType.ZIP]!! + 1
+                            counts.merge(FileType.ZIP, 1, Int::plus)
                         }
                         if (isDoc(mimeType, ext)) {
-                            counts[FileType.DOCUMENT] = counts[FileType.DOCUMENT]!! + 1
+                            counts.merge(FileType.DOCUMENT, 1, Int::plus)
                         }
                     }
                 }

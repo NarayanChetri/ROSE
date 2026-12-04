@@ -2,6 +2,7 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="sharedpref" path="rose_prefs.xml"/>
+        <exclude domain="file" path="recent_files_cache.json"/>
     </cloud-backup>
     <device-transfer>
         <include domain="sharedpref" path="."/>

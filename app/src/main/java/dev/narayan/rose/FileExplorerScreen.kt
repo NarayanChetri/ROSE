@@ -266,8 +266,8 @@ private fun performDragSelect(
             if (visibleIndices.isNotEmpty()) {
                 val firstVisible = visibleIndices.first()
                 val lastVisible = visibleIndices.last()
-                val firstRect = state.itemBounds[files[firstVisible].file.absolutePath]!!
-                val lastRect = state.itemBounds[files[lastVisible].file.absolutePath]!!
+                val firstRect = state.itemBounds[files[firstVisible].file.absolutePath] ?: return
+                val lastRect = state.itemBounds[files[lastVisible].file.absolutePath] ?: return
 
                 if (pos.y < firstRect.top) targetIndex = firstVisible
                 else if (pos.y > lastRect.bottom) targetIndex = lastVisible
@@ -1278,8 +1278,9 @@ fun FileExplorerScreen(
                                                         Modifier.alpha(0.5f)
                                                     } else {
                                                         Modifier.clickable {
-                                                            val dest = File(viewModel.currentPath, viewModel.extractionSource!!.nameWithoutExtension)
-                                                            viewModel.startExtraction(viewModel.extractionSource!!, dest)
+                                                            val source = viewModel.extractionSource ?: return@clickable
+                                                            val dest = File(viewModel.currentPath, source.nameWithoutExtension)
+                                                            viewModel.startExtraction(source, dest)
                                                         }
                                                     }
                                                 )
@@ -1396,7 +1397,10 @@ fun FileExplorerScreen(
                                             }
                                         }
                                         viewModel.currentZipFile != null -> {
-                                            viewModel.openArchive(viewModel.currentZipFile!!, viewModel.currentZipEntryPath)
+                                            val zipFile = viewModel.currentZipFile
+                                            if (zipFile != null) {
+                                                viewModel.openArchive(zipFile, viewModel.currentZipEntryPath)
+                                            }
                                         }
                                         else -> {
                                             viewModel.loadFiles(viewModel.currentPath, isManualRefresh = true)
@@ -2381,8 +2385,7 @@ fun FileExplorerScreen(
                                     }
                                 }
 
-                                if (viewModel.propertiesFile != null) {
-                                    val propItem = viewModel.propertiesFile!!
+                                viewModel.propertiesFile?.let { propItem ->
                                     PropertiesDialog(
                                         fileItem = propItem,
                                         onDismiss = { viewModel.closeProperties() },
