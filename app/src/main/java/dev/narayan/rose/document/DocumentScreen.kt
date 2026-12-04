@@ -134,6 +134,15 @@ fun DocumentScreen(
     // Callback to extract edited text from the active editor
     var getActiveEditorText by remember { mutableStateOf<(() -> String)?>(null) }
 
+    val isEffectiveReadOnly = source.isReadOnly || (documentData?.isTruncated == true)
+
+    LaunchedEffect(isEffectiveReadOnly) {
+        if (isEffectiveReadOnly && currentMode == DocumentMode.EDIT) {
+            keyboardController?.hide()
+            currentMode = DocumentMode.VIEW
+        }
+    }
+
     // Fast search match calculation
     val currentContent = documentData?.content ?: ""
     val searchMatches = remember(currentContent, searchQuery, isSearching) {
@@ -237,7 +246,7 @@ fun DocumentScreen(
                 keyboardController?.hide()
             }
             currentMode == DocumentMode.EDIT -> {
-                if (isDirty && !source.isReadOnly) {
+                if (isDirty && !isEffectiveReadOnly) {
                     showUnsavedDialog = true
                 } else {
                     keyboardController?.hide()
@@ -256,7 +265,7 @@ fun DocumentScreen(
     }
 
     fun saveDocument(onComplete: () -> Unit = {}) {
-        if (source.isReadOnly) {
+        if (isEffectiveReadOnly) {
             Toast.makeText(context, R.string.doc_read_only_warning, Toast.LENGTH_SHORT).show()
             return
         }
@@ -528,7 +537,7 @@ fun DocumentScreen(
                     StatRow(stringResource(R.string.doc_stat_chars), stats.charCount.toString())
                     StatRow(stringResource(R.string.doc_stat_encoding), stats.encoding)
                     StatRow(stringResource(R.string.doc_stat_line_ending), stats.lineEnding.label)
-                    if (source.isReadOnly) {
+                    if (isEffectiveReadOnly) {
                         Spacer(modifier = Modifier.height(4.dp))
                         Surface(
                             color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
@@ -574,7 +583,7 @@ fun DocumentScreen(
                                         .background(MaterialTheme.colorScheme.primary, CircleShape)
                                 )
                             }
-                            if (source.isReadOnly) {
+                            if (isEffectiveReadOnly) {
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Surface(
                                     color = MaterialTheme.colorScheme.surfaceVariant,
@@ -626,8 +635,8 @@ fun DocumentScreen(
                             )
                         }
 
-                        // Edit button (only visible in VIEW mode)
-                        if (currentMode == DocumentMode.VIEW) {
+                        // Edit button (only visible in VIEW mode for editable, non-truncated documents)
+                        if (!isEffectiveReadOnly && documentData != null && currentMode == DocumentMode.VIEW) {
                             IconButton(onClick = {
                                 currentMode = DocumentMode.EDIT
                             }) {
@@ -639,8 +648,8 @@ fun DocumentScreen(
                             }
                         }
 
-                        // Save button (only in EDIT mode)
-                        if (!source.isReadOnly && currentMode == DocumentMode.EDIT) {
+                        // Save button (only in EDIT mode for editable, non-truncated documents)
+                        if (!isEffectiveReadOnly && currentMode == DocumentMode.EDIT) {
                             IconButton(
                                 onClick = { saveDocument() },
                                 enabled = isDirty && !isSaving
@@ -674,7 +683,7 @@ fun DocumentScreen(
                                     },
                                     leadingIcon = { Icon(Icons.Default.Info, contentDescription = null) }
                                 )
-                                if (currentMode == DocumentMode.EDIT || documentData?.isLargeFile == true) {
+                                if ((!isEffectiveReadOnly && currentMode == DocumentMode.EDIT) || documentData?.isLargeFile == true) {
                                     DropdownMenuItem(
                                         text = {
                                             Text(if (wordWrap) "${stringResource(R.string.doc_word_wrap)}: ON" else "${stringResource(R.string.doc_word_wrap)}: OFF")
@@ -1004,7 +1013,7 @@ fun DocumentScreen(
                             }
                         } else if (doc.isLargeFile) {
                             // Large File Mode (≥ 50,000 chars / ~800KB+)
-                            if (currentMode == DocumentMode.VIEW) {
+                            if (isEffectiveReadOnly || currentMode == DocumentMode.VIEW) {
                                 VirtualizedTextViewer(
                                     doc = doc,
                                     wordWrap = wordWrap,
@@ -1030,9 +1039,9 @@ fun DocumentScreen(
                             SmallFileTextEditorContent(
                                 content = doc.content,
                                 onContentChange = { newText ->
-                                    isDirty = true
+                                    if (!isEffectiveReadOnly) isDirty = true
                                 },
-                                isReadOnly = source.isReadOnly || currentMode == DocumentMode.VIEW,
+                                isReadOnly = isEffectiveReadOnly || currentMode == DocumentMode.VIEW,
                                 wordWrap = wordWrap,
                                 showLineNumbers = showLineNumbers,
                                 useMonospace = useMonospace,

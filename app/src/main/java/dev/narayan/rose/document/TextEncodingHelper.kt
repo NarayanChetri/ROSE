@@ -248,6 +248,9 @@ object TextEncodingHelper {
 
     /**
      * Safely saves text to a content/file Uri via ContentResolver.
+     * File URIs use atomic [saveFile]; content URIs stage the full encoded payload
+     * in a cache temp file before opening the target URI so encoding or disk errors
+     * never truncate the destination.
      */
     fun saveUri(
         context: Context,
@@ -257,26 +260,50 @@ object TextEncodingHelper {
         lineEnding: LineEnding = LineEnding.LF,
         includeBom: Boolean = false
     ): Result<Unit> {
+        if (targetUri.scheme == "file") {
+            val filePath = targetUri.path ?: return Result.failure(IOException("Invalid file URI: $targetUri"))
+            return saveFile(context, File(filePath), content, charsetName, lineEnding, includeBom)
+        }
+
+        val tempFile = File(
+            context.cacheDir,
+            "rose_uri_save_${System.currentTimeMillis()}_${java.util.UUID.randomUUID()}.tmp"
+        )
         return try {
             val normalized = normalizeLineEndings(content, lineEnding)
             val charset = try { Charset.forName(charsetName) } catch (e: Exception) { StandardCharsets.UTF_8 }
             val textBytes = normalized.toByteArray(charset)
 
-            context.contentResolver.openOutputStream(targetUri, "wt")?.use { os ->
+            FileOutputStream(tempFile).use { fos ->
                 if (includeBom && charset == StandardCharsets.UTF_8) {
-                    os.write(byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()))
+                    fos.write(byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()))
                 }
-                os.write(textBytes)
-                os.flush()
+                fos.write(textBytes)
+                fos.flush()
+                fos.channel.force(true)
+            }
+
+            val resolver = context.contentResolver
+            val outputStream = try {
+                resolver.openOutputStream(targetUri, "wt")
+            } catch (e: IllegalArgumentException) {
+                resolver.openOutputStream(targetUri, "w")
+            } catch (e: UnsupportedOperationException) {
+                resolver.openOutputStream(targetUri)
             } ?: throw IOException("Could not open stream for $targetUri")
 
-            if (targetUri.scheme == "file" && targetUri.path != null) {
-                rescanForMediaStore(context, File(targetUri.path!!))
+            outputStream.use { os ->
+                tempFile.inputStream().use { input ->
+                    input.copyTo(os)
+                }
+                os.flush()
             }
 
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)
+        } finally {
+            runCatching { if (tempFile.exists()) tempFile.delete() }
         }
     }
 }
