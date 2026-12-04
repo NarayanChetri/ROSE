@@ -424,7 +424,7 @@
     <!-- Updates -->
     <string name="settings_section_updates">Updates</string>
     <string name="settings_auto_check_updates">Check for updates automatically</string>
-    <string name="settings_auto_check_updates_subtitle">Check for new versions on app launch (at most once every 24 hours)</string>
+    <string name="settings_auto_check_updates_subtitle">Check for new versions when the app is opened</string>
     <string name="settings_auto_check_updates_sheet_subtitle">Automatically check on launch</string>
     <string name="action_skip_version">Skip this version</string>
     <string name="toast_skipped_version_info">You can still download it from the About section.</string>

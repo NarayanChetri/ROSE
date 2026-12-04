@@ -413,7 +413,7 @@
     <!-- Updates -->
     <string name="settings_section_updates">更新</string>
     <string name="settings_auto_check_updates">自动检查更新</string>
-    <string name="settings_auto_check_updates_subtitle">启动应用时检查新版本（每 24 小时最多检查一次）</string>
+    <string name="settings_auto_check_updates_subtitle">打开应用时检查新版本</string>
     <string name="settings_auto_check_updates_sheet_subtitle">启动时自动检查</string>
     <string name="action_skip_version">跳过此版本</string>
     <string name="toast_skipped_version_info">你仍然可以在“关于”页面下载此版本。</string>

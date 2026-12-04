@@ -343,40 +343,9 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                     }
                 }
 
-                // Automatic & manual update bottom sheet
-                val updateCheckResult = viewModel.updateCheckResult
-                if (updateCheckResult is UpdateCheckResult.UpdateAvailable) {
-                    val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
-                    val context = androidx.compose.ui.platform.LocalContext.current
-                    UpdateBottomSheet(
-                        info = updateCheckResult.info,
-                        downloadState = viewModel.updateDownloadState,
-                        autoCheckEnabled = viewModel.autoCheckUpdates,
-                        onAutoCheckToggle = { viewModel.setAutoCheckUpdates(it) },
-                        onDismiss = {
-                            viewModel.dismissUpdateSheet()
-                        },
-                        onUpdate = {
-                            if (updateCheckResult.info.apkUrl != null) {
-                                viewModel.downloadAndInstallUpdate(updateCheckResult.info)
-                            } else {
-                                uriHandler.openUri(updateCheckResult.info.downloadUrl)
-                                viewModel.dismissUpdateSheet()
-                            }
-                        },
-                        onInstallClick = {
-                            viewModel.installDownloadedUpdate()
-                        },
-                        onSkipVersion = {
-                            viewModel.skipVersion(updateCheckResult.info.tagName)
-                            Toast.makeText(
-                                context,
-                                context.getString(R.string.toast_skipped_version_info),
-                                Toast.LENGTH_LONG
-                            ).show()
-                        }
-                    )
-                }
+                // Update bottom sheet is rendered inside the granted-storage Box below
+                // so automatic checks only appear when the user is idle and not
+                // performing any operations.
 
                 // Handle SAF requests
                 LaunchedEffect(viewModel.pendingSafPath) {
@@ -430,10 +399,22 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
 
                     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
                     var storageGranted by remember { mutableStateOf(hasStoragePermission()) }
+                    var isActivityResumed by remember {
+                        mutableStateOf(
+                            lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
+                        )
+                    }
                     DisposableEffect(lifecycleOwner) {
                         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
-                            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
-                                storageGranted = hasStoragePermission()
+                            when (event) {
+                                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> {
+                                    storageGranted = hasStoragePermission()
+                                    isActivityResumed = true
+                                }
+                                androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> {
+                                    isActivityResumed = false
+                                }
+                                else -> {}
                             }
                         }
                         lifecycleOwner.lifecycle.addObserver(observer)
@@ -1060,6 +1041,97 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                                     }
                                 }
                             }
+
+                            // Automatic & manual update bottom sheet:
+                            // - Manual check (About -> Check for updates) appears immediately.
+                            // - Automatic check only appears once the user is idle on their
+                            //   landing screen with no active jobs, selections, clipboard,
+                            //   search, modals, or external intent flows.
+                            val updateCheckResult = viewModel.updateCheckResult
+                            var autoUpdateSheetVisible by remember { mutableStateOf(false) }
+
+                            val isOnIdleHome = screen is AppScreen.Home &&
+                                homePagerState.currentPage == 1 &&
+                                !homeListState.isScrollInProgress &&
+                                !homePagerState.isScrollInProgress
+                            val isOnIdleStartFiles = viewModel.startPage == StartPage.ALL_FILES &&
+                                screen is AppScreen.Files
+
+                            val isSafeToShowAutoUpdate = isActivityResumed &&
+                                !isOpenedFromExternalIntent &&
+                                pendingArchiveRequest == null &&
+                                pendingDocument == null &&
+                                sharedUris == null &&
+                                !pendingFtpNavigation &&
+                                !viewModel.pendingUsbNavigation &&
+                                viewModel.pendingNavigationPath == null &&
+                                activeJobs.isEmpty() &&
+                                !showJobDetailsDialog &&
+                                !showNotificationPrimer &&
+                                viewModel.passphrasePromptItem == null &&
+                                viewModel.operationFailureReport == null &&
+                                viewModel.pendingSafPath == null &&
+                                viewModel.pendingShizukuPath == null &&
+                                viewModel.propertiesFile == null &&
+                                !viewModel.isSelectionMode &&
+                                viewModel.selectedFiles.isEmpty() &&
+                                viewModel.clipboardFiles.isEmpty() &&
+                                !viewModel.isLoading &&
+                                !viewModel.isRefreshing &&
+                                viewModel.currentZipFile == null &&
+                                !isHomeSearching &&
+                                !isRecentSearching &&
+                                viewModel.activeModalCount == 0 &&
+                                (isOnIdleHome || isOnIdleStartFiles)
+
+                            LaunchedEffect(updateCheckResult, isSafeToShowAutoUpdate) {
+                                if (updateCheckResult !is UpdateCheckResult.UpdateAvailable) {
+                                    autoUpdateSheetVisible = false
+                                } else if (!updateCheckResult.isAutoCheck) {
+                                    autoUpdateSheetVisible = true
+                                } else if (isSafeToShowAutoUpdate && !autoUpdateSheetVisible) {
+                                    kotlinx.coroutines.delay(800)
+                                    autoUpdateSheetVisible = true
+                                }
+                            }
+
+                            val shouldShowUpdateSheet = updateCheckResult is UpdateCheckResult.UpdateAvailable &&
+                                (!updateCheckResult.isAutoCheck ||
+                                    autoUpdateSheetVisible ||
+                                    viewModel.updateDownloadState !is UpdateDownloadState.Idle)
+
+                            if (shouldShowUpdateSheet && updateCheckResult is UpdateCheckResult.UpdateAvailable) {
+                                val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
+                                val context = androidx.compose.ui.platform.LocalContext.current
+                                UpdateBottomSheet(
+                                    info = updateCheckResult.info,
+                                    downloadState = viewModel.updateDownloadState,
+                                    autoCheckEnabled = viewModel.autoCheckUpdates,
+                                    onAutoCheckToggle = { viewModel.setAutoCheckUpdates(it) },
+                                    onDismiss = {
+                                        viewModel.dismissUpdateSheet()
+                                    },
+                                    onUpdate = {
+                                        if (updateCheckResult.info.apkUrl != null) {
+                                            viewModel.downloadAndInstallUpdate(updateCheckResult.info)
+                                        } else {
+                                            uriHandler.openUri(updateCheckResult.info.downloadUrl)
+                                            viewModel.dismissUpdateSheet()
+                                        }
+                                    },
+                                    onInstallClick = {
+                                        viewModel.installDownloadedUpdate()
+                                    },
+                                    onSkipVersion = {
+                                        viewModel.skipVersion(updateCheckResult.info.tagName)
+                                        Toast.makeText(
+                                            context,
+                                            context.getString(R.string.toast_skipped_version_info),
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                )
+                            }
                         }
                     } else {
                         PermissionPlaceholder(onRequestPermission = { checkPermissions() })
@@ -1132,10 +1204,25 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                 uris?.let { sharedUris = it }
             }
             android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
-                // The user tapped ROSE in the Android USB app-chooser dialog.
-                // Tell the ViewModel to automatically navigate to the first
-                // USB storage device it sees once Android finishes mounting it.
-                viewModel.handleUsbDeviceAttached()
+                // Only handle USB Mass Storage devices (pen drives / external drives);
+                // ignore any non-storage USB peripherals such as USB DACs.
+                val usbDevice = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(
+                        android.hardware.usb.UsbManager.EXTRA_DEVICE,
+                        android.hardware.usb.UsbDevice::class.java
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(android.hardware.usb.UsbManager.EXTRA_DEVICE)
+                }
+                val isMassStorage = usbDevice == null ||
+                    usbDevice.deviceClass == android.hardware.usb.UsbConstants.USB_CLASS_MASS_STORAGE ||
+                    (0 until usbDevice.interfaceCount).any {
+                        usbDevice.getInterface(it).interfaceClass == android.hardware.usb.UsbConstants.USB_CLASS_MASS_STORAGE
+                    }
+                if (isMassStorage) {
+                    viewModel.handleUsbDeviceAttached()
+                }
             }
         }
     }

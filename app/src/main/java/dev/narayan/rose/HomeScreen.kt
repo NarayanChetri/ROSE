@@ -258,6 +258,11 @@ fun HomeScreen(
     var fileForRename by remember { mutableStateOf<FileItem?>(null) }
     var fileForDelete by remember { mutableStateOf<FileItem?>(null) }
 
+    ModalBusyTracker(
+        viewModel = viewModel,
+        active = showMenu || isSearching || fileForRename != null || fileForDelete != null
+    )
+
     val context = androidx.compose.ui.platform.LocalContext.current
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -1682,6 +1687,11 @@ private fun QuickAccessSection(viewModel: RoseViewModel, onOpenPath: (String) ->
     var showAddDialog by remember { mutableStateOf(false) }
     var itemPendingRemoval by remember { mutableStateOf<QuickItem?>(null) }
 
+    ModalBusyTracker(
+        viewModel = viewModel,
+        active = showAddDialog || itemPendingRemoval != null
+    )
+
     val items = remember(viewModel.quickAccessRemoved, viewModel.quickAccessCustomPaths) {
         val defaultItems = defaultQuickAccessFolders.mapNotNull { (id, dir, labelRes) ->
             if (viewModel.quickAccessRemoved.contains(id)) return@mapNotNull null
@@ -1949,6 +1959,11 @@ private fun StorageSection(
 
     var storagePendingRemoval by remember { mutableStateOf<StorageDevice.DocumentTree?>(null) }
     var pendingStorageUriForLock by remember { mutableStateOf<android.net.Uri?>(null) }
+
+    ModalBusyTracker(
+        viewModel = viewModel,
+        active = storagePendingRemoval != null || pendingStorageUriForLock != null
+    )
 
     val openDocumentTreeLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
         contract = androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()

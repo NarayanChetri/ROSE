@@ -1528,12 +1528,19 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             updatePreferences.skippedVersionFlow.collect { skipped ->
-                _skippedVersion.value = skipped
-                settings.skippedUpdateVersion = skipped
+                if (!skipped.isNullOrBlank()) {
+                    _skippedVersion.value = skipped
+                    settings.skippedUpdateVersion = skipped
+                } else {
+                    val savedSkipped = settings.skippedUpdateVersion
+                    if (!savedSkipped.isNullOrBlank()) {
+                        updatePreferences.setSkippedVersion(savedSkipped)
+                    }
+                }
             }
         }
 
-        // Automatic update check on app launch (throttled to once per 24 hours)
+        // Automatic update check once when the app is opened
         performAutoUpdateCheckIfNeeded()
     }
 
@@ -3965,7 +3972,9 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
                 storageDevices.addAll(devices)
 
                 if (pendingUsbNavigation) {
-                    val usb = devices.filterIsInstance<StorageDevice.Physical>().firstOrNull { it.isSdCard }
+                    val physicalDevices = devices.filterIsInstance<StorageDevice.Physical>()
+                    val usb = physicalDevices.firstOrNull { it.isUsb }
+                        ?: physicalDevices.firstOrNull { it.isSdCard }
                     if (usb != null) {
                         currentPath = usb.path
                         loadFiles(usb.path)
@@ -4298,9 +4307,17 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
 
     // ----- Update Check (GitHub Releases) -----
 
-    companion object {
-        private var autoUpdateCheckedInProcess = false
-        private const val AUTO_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000L // 24 hours
+    private var autoUpdateCheckedOnOpen = false
+
+    var activeModalCount by mutableIntStateOf(0)
+        private set
+
+    fun incrementActiveModals() {
+        activeModalCount++
+    }
+
+    fun decrementActiveModals() {
+        activeModalCount = (activeModalCount - 1).coerceAtLeast(0)
     }
 
     var updateCheckResult by mutableStateOf<UpdateCheckResult>(UpdateCheckResult.Idle)
@@ -4329,7 +4346,7 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
     fun skipVersion(versionTag: String) {
         _skippedVersion.value = versionTag
         settings.skippedUpdateVersion = versionTag
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + NonCancellable) {
             updatePreferences.setSkippedVersion(versionTag)
         }
         dismissUpdateSheet()
@@ -4342,10 +4359,9 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
     /**
      * Checks GitHub releases for a newer version.
      *
-     * @param isAutoCheck When true (e.g. on app launch):
+     * @param isAutoCheck When true (e.g. on app open):
      * - Respects the [autoCheckUpdates] toggle (makes zero network calls if disabled).
-     * - Only runs once per app process.
-     * - Throttled to at most once every 24 hours using DataStore.
+     * - Runs once when the app is opened.
      * - Fails silently on any network or parsing error.
      * - Ignores releases already marked as skipped.
      *
@@ -4356,21 +4372,14 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
     fun checkForUpdates(isAutoCheck: Boolean = false) {
         if (isAutoCheck) {
             if (!autoCheckUpdates) return
-            if (autoUpdateCheckedInProcess) return
-            autoUpdateCheckedInProcess = true
+            if (autoUpdateCheckedOnOpen) return
+            autoUpdateCheckedOnOpen = true
         } else {
             if (updateCheckResult is UpdateCheckResult.Checking) return
             updateCheckResult = UpdateCheckResult.Checking
         }
 
         viewModelScope.launch(Dispatchers.IO) {
-            if (isAutoCheck) {
-                val lastCheck = updatePreferences.getLastCheckTime()
-                val now = System.currentTimeMillis()
-                if (now - lastCheck < AUTO_UPDATE_INTERVAL_MS && lastCheck > 0L) {
-                    return@launch
-                }
-            }
 
             var connection: HttpURLConnection? = null
             try {
@@ -4411,7 +4420,9 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
 
                     if (isUpdateAvailable) {
                         if (isAutoCheck) {
-                            val skipped = updatePreferences.getSkippedVersion() ?: skippedVersion
+                            val skipped = updatePreferences.getSkippedVersion()
+                                ?: skippedVersion
+                                ?: settings.skippedUpdateVersion
                             if (!skipped.isNullOrBlank() && !SemanticVersion.isNewerVersion(skipped, tagName)) {
                                 return@launch
                             }
@@ -4423,7 +4434,8 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
                                 updateDownloadState = UpdateDownloadState.Idle
                             }
                             updateCheckResult = UpdateCheckResult.UpdateAvailable(
-                                UpdateInfo(tagName, body, htmlUrl, apkUrl)
+                                info = UpdateInfo(tagName, body, htmlUrl, apkUrl),
+                                isAutoCheck = isAutoCheck
                             )
                         }
                     } else {
@@ -4635,7 +4647,10 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
 sealed class UpdateCheckResult {
     object Idle : UpdateCheckResult()
     object Checking : UpdateCheckResult()
-    data class UpdateAvailable(val info: UpdateInfo) : UpdateCheckResult()
+    data class UpdateAvailable(
+        val info: UpdateInfo,
+        val isAutoCheck: Boolean = false
+    ) : UpdateCheckResult()
     object UpToDate : UpdateCheckResult()
     data class Error(val message: String) : UpdateCheckResult()
 }
@@ -4654,4 +4669,16 @@ sealed class UpdateDownloadState {
     }
     data class ReadyToInstall(val file: File) : UpdateDownloadState()
     data class Error(val message: String) : UpdateDownloadState()
+}
+
+@Composable
+fun ModalBusyTracker(viewModel: RoseViewModel, active: Boolean) {
+    DisposableEffect(active) {
+        if (active) {
+            viewModel.incrementActiveModals()
+            onDispose { viewModel.decrementActiveModals() }
+        } else {
+            onDispose {}
+        }
+    }
 }

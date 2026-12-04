@@ -1,10 +1,10 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <!--
-    USB device filter: an empty <usb-device> element with no vendor-id /
-    product-id restrictions matches ALL USB devices, so ROSE appears in
-    the "Choose an app for the USB device" chooser regardless of which
-    USB drive / OTG adapter is plugged in.
+    USB device filter: restrict to USB Mass Storage devices (class 8 /
+    USB_CLASS_MASS_STORAGE) so ROSE appears in the USB chooser for pen drives,
+    flash drives, card readers, and external drives without triggering system
+    popups for USB DACs, audio interfaces, keyboards, or other peripherals.
 -->
 <resources>
-    <usb-device />
+    <usb-device class="8" />
 </resources>

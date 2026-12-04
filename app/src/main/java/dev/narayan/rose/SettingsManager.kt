@@ -242,7 +242,7 @@ class SettingsManager(context: Context) {
 
     var skippedUpdateVersion: String?
         get() = prefs.getString(KEY_SKIPPED_UPDATE_VERSION, null)
-        set(value) = prefs.edit { putString(KEY_SKIPPED_UPDATE_VERSION, value) }
+        set(value) = prefs.edit(commit = true) { putString(KEY_SKIPPED_UPDATE_VERSION, value) }
 
     var addedStorageUris: Set<String>
         get() = prefs.getStringSet(KEY_ADDED_STORAGE_URIS, emptySet()) ?: emptySet()

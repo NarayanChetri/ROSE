@@ -344,8 +344,12 @@ fun UpdateBottomSheet(
                 // Skip this version button
                 OutlinedButton(
                     onClick = {
-                        smoothDismiss {
-                            onSkipVersion()
+                        coroutineScope.launch {
+                            try {
+                                sheetState.hide()
+                            } finally {
+                                onSkipVersion()
+                            }
                         }
                     },
                     modifier = Modifier

@@ -22,8 +22,8 @@ android {
         applicationId = "dev.narayan.rose"
         minSdk = 24
         targetSdk = 36
-        versionCode = 22
-        versionName = "2.2"
+        versionCode = 23
+        versionName = "2.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

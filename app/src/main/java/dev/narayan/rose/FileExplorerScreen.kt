@@ -345,6 +345,18 @@ fun FileExplorerScreen(
 
     // Screens: "Main", "Settings", "About"
     var activeScreen by remember { mutableStateOf("Main") }
+
+    ModalBusyTracker(
+        viewModel = viewModel,
+        active = showCreateFileDialog ||
+            showCreateFolderDialog ||
+            showCompressDialog ||
+            showRenameDialog != null ||
+            showExtractionDialog != null ||
+            pendingDelete != null ||
+            isSearching ||
+            activeScreen != "Main"
+    )
     var lastNonZipView by remember(startPath, startCategory, startRecent, startFavourites, navKey) {
         mutableStateOf(
             when {
