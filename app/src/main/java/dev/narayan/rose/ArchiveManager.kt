@@ -571,8 +571,14 @@ object ArchiveManager {
         }
     }
 
-    fun extractTo(archiveFile: File, entryName: String, dest: File, passphrase: String? = null) {
-        var extractedAny = false
+    fun extractTo(
+        archiveFile: File,
+        entryName: String,
+        dest: File,
+        passphrase: String? = null,
+        resolveDest: ((relativePath: String, defaultDest: File, isDirectory: Boolean, size: Long, lastModified: Long) -> File?)? = null
+    ) {
+        var matchedAny = false
         try {
             RandomAccessFile(archiveFile, "r").use { raf ->
                 val channel = raf.channel
@@ -580,40 +586,56 @@ object ArchiveManager {
                 try {
                     setupReadArchive(archive, channel, passphrase)
                     Archive.readOpen1(archive)
-                    
+
                     val cleanEntryName = entryName.trimStart('/')
                     val prefix = cleanEntryName.trimEnd('/') + "/"
                     val destCanonicalPath = dest.canonicalPath
-                    
+
                     while (true) {
                         val entry = Archive.readNextHeader(archive)
                         if (entry == 0L) break
-                        
+
                         val name = getEntryName(entry).trimStart('/')
                         val isDir = ArchiveEntry.filetype(entry) == ArchiveEntry.AE_IFDIR
-                        
+                        val entrySize = if (isDir) 0L else ArchiveEntry.size(entry).coerceAtLeast(0L)
+                        val entryMtime = ArchiveEntry.mtime(entry).let { if (it > 0L) it * 1000L else 0L }
+
                         if (name == cleanEntryName || name == "$cleanEntryName/") {
                             if (!isDir) {
-                                val parent = dest.parentFile?.canonicalFile
-                                if (parent != null && !destCanonicalPath.startsWith(parent.path + File.separator) && destCanonicalPath != parent.path) {
+                                matchedAny = true
+                                val targetDest = if (resolveDest != null) {
+                                    resolveDest(name, dest, false, entrySize, entryMtime) ?: return
+                                } else {
+                                    dest
+                                }
+                                val targetCanonicalPath = targetDest.canonicalPath
+                                val parent = targetDest.parentFile?.canonicalFile
+                                if (parent != null && !targetCanonicalPath.startsWith(parent.path + File.separator) && targetCanonicalPath != parent.path) {
                                     throw SecurityException("Zip Slip detected: target file escapes parent directory: $name")
                                 }
-                                dest.parentFile?.mkdirs()
-                                dest.outputStream().use { output -> copyData(archive, output, !passphrase.isNullOrEmpty()) }
-                                extractedAny = true
+                                targetDest.parentFile?.mkdirs()
+                                targetDest.outputStream().use { output -> copyData(archive, output, !passphrase.isNullOrEmpty()) }
                                 return
                             }
                         } else if (name.startsWith(prefix)) {
                             val relative = name.removePrefix(prefix)
-                            val childDest = File(dest, relative)
-                            if (childDest.canonicalPath.startsWith(destCanonicalPath + File.separator) || childDest.canonicalPath == destCanonicalPath) {
-                                if (isDir) {
-                                    childDest.mkdirs()
+                            val defaultChildDest = File(dest, relative)
+                            if (defaultChildDest.canonicalPath.startsWith(destCanonicalPath + File.separator) || defaultChildDest.canonicalPath == destCanonicalPath) {
+                                matchedAny = true
+                                val targetChildDest = if (resolveDest != null) {
+                                    resolveDest(relative, defaultChildDest, isDir, entrySize, entryMtime) ?: continue
                                 } else {
-                                    childDest.parentFile?.mkdirs()
-                                    childDest.outputStream().use { output -> copyData(archive, output, !passphrase.isNullOrEmpty()) }
+                                    defaultChildDest
                                 }
-                                extractedAny = true
+                                val targetChildCanonical = targetChildDest.canonicalPath
+                                if (targetChildCanonical.startsWith(destCanonicalPath + File.separator) || targetChildCanonical == destCanonicalPath) {
+                                    if (isDir) {
+                                        targetChildDest.mkdirs()
+                                    } else {
+                                        targetChildDest.parentFile?.mkdirs()
+                                        targetChildDest.outputStream().use { output -> copyData(archive, output, !passphrase.isNullOrEmpty()) }
+                                    }
+                                }
                             }
                         }
                     }
@@ -621,20 +643,33 @@ object ArchiveManager {
                     Archive.readFree(archive)
                 }
             }
+        } catch (e: java.io.InterruptedIOException) {
+            throw e
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             e.printStackTrace()
         }
 
-        if (!extractedAny) {
+        if (!matchedAny) {
             try {
-                extractToZipFallback(archiveFile, entryName, dest)
+                extractToZipFallback(archiveFile, entryName, dest, resolveDest)
+            } catch (e: java.io.InterruptedIOException) {
+                throw e
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 e.printStackTrace()
             }
         }
     }
 
-    private fun extractToZipFallback(archiveFile: File, entryName: String, dest: File) {
+    private fun extractToZipFallback(
+        archiveFile: File,
+        entryName: String,
+        dest: File,
+        resolveDest: ((relativePath: String, defaultDest: File, isDirectory: Boolean, size: Long, lastModified: Long) -> File?)? = null
+    ) {
         ZipFile(archiveFile).use { zip ->
             val cleanEntryName = entryName.trimStart('/')
             val prefix = cleanEntryName.trimEnd('/') + "/"
@@ -645,29 +680,45 @@ object ArchiveManager {
                 val entry = enumEntries.nextElement()
                 val name = entry.name.trimStart('/')
                 val isDir = entry.isDirectory
+                val entrySize = if (isDir) 0L else entry.size.coerceAtLeast(0L)
+                val entryMtime = entry.time.takeIf { it > 0L } ?: 0L
 
                 if (name == cleanEntryName || name == "$cleanEntryName/") {
                     if (!isDir) {
-                        val parent = dest.parentFile?.canonicalFile
-                        if (parent != null && !destCanonicalPath.startsWith(parent.path + File.separator) && destCanonicalPath != parent.path) {
+                        val targetDest = if (resolveDest != null) {
+                            resolveDest(name, dest, false, entrySize, entryMtime) ?: return
+                        } else {
+                            dest
+                        }
+                        val targetCanonicalPath = targetDest.canonicalPath
+                        val parent = targetDest.parentFile?.canonicalFile
+                        if (parent != null && !targetCanonicalPath.startsWith(parent.path + File.separator) && targetCanonicalPath != parent.path) {
                             throw SecurityException("Zip Slip detected: target file escapes parent directory: $name")
                         }
-                        dest.parentFile?.mkdirs()
-                        dest.outputStream().use { output ->
+                        targetDest.parentFile?.mkdirs()
+                        targetDest.outputStream().use { output ->
                             zip.getInputStream(entry).use { input -> input.copyTo(output, BUFFER_SIZE) }
                         }
                         return
                     }
                 } else if (name.startsWith(prefix)) {
                     val relative = name.removePrefix(prefix)
-                    val childDest = File(dest, relative)
-                    if (childDest.canonicalPath.startsWith(destCanonicalPath + File.separator) || childDest.canonicalPath == destCanonicalPath) {
-                        if (isDir) {
-                            childDest.mkdirs()
+                    val defaultChildDest = File(dest, relative)
+                    if (defaultChildDest.canonicalPath.startsWith(destCanonicalPath + File.separator) || defaultChildDest.canonicalPath == destCanonicalPath) {
+                        val targetChildDest = if (resolveDest != null) {
+                            resolveDest(relative, defaultChildDest, isDir, entrySize, entryMtime) ?: continue
                         } else {
-                            childDest.parentFile?.mkdirs()
-                            childDest.outputStream().use { output ->
-                                zip.getInputStream(entry).use { input -> input.copyTo(output, BUFFER_SIZE) }
+                            defaultChildDest
+                        }
+                        val targetChildCanonical = targetChildDest.canonicalPath
+                        if (targetChildCanonical.startsWith(destCanonicalPath + File.separator) || targetChildCanonical == destCanonicalPath) {
+                            if (isDir) {
+                                targetChildDest.mkdirs()
+                            } else {
+                                targetChildDest.parentFile?.mkdirs()
+                                targetChildDest.outputStream().use { output ->
+                                    zip.getInputStream(entry).use { input -> input.copyTo(output, BUFFER_SIZE) }
+                                }
                             }
                         }
                     }

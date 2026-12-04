@@ -482,6 +482,25 @@
     <string name="delete_items_notice_permanent">%1$d items will be permanently deleted from this device. This cannot be undone.</string>
     <string name="delete_single_notice_permanent">This item will be permanently deleted from this device. This cannot be undone.</string>
 
+    <!-- Conflict Resolution Dialog -->
+    <string name="conflict_title_file" tools:ignore="MissingTranslation">File already exists</string>
+    <string name="conflict_title_folder" tools:ignore="MissingTranslation">Folder already exists</string>
+    <string name="conflict_title_item" tools:ignore="MissingTranslation">Item already exists</string>
+    <string name="conflict_subtitle" tools:ignore="MissingTranslation">%1$s to %2$s</string>
+    <string name="conflict_label_new" tools:ignore="MissingTranslation">New</string>
+    <string name="conflict_label_existing" tools:ignore="MissingTranslation">Existing</string>
+    <string name="conflict_item_folder" tools:ignore="MissingTranslation">Folder</string>
+    <string name="conflict_same_file_note" tools:ignore="MissingTranslation">Source and destination are the same, so Replace is unavailable.</string>
+    <string name="conflict_apply_to_all" tools:ignore="MissingTranslation">Apply to all</string>
+    <string name="conflict_action_replace" tools:ignore="MissingTranslation">Replace</string>
+    <string name="conflict_action_replace_file_desc" tools:ignore="MissingTranslation">Overwrite the existing file</string>
+    <string name="conflict_action_replace_folder_desc" tools:ignore="MissingTranslation">Merge into the existing folder</string>
+    <string name="conflict_action_replace_type_desc" tools:ignore="MissingTranslation">Delete the existing item and replace it</string>
+    <string name="conflict_action_keep_both" tools:ignore="MissingTranslation">Keep Both</string>
+    <string name="conflict_action_keep_both_desc" tools:ignore="MissingTranslation">Save with a new name (e.g. name (1))</string>
+    <string name="conflict_action_skip" tools:ignore="MissingTranslation">Skip</string>
+    <string name="conflict_action_skip_desc" tools:ignore="MissingTranslation">Leave the existing item untouched</string>
+
     <!-- Document Viewer & Text Editor -->
     <string name="doc_reader_title">Document</string>
     <string name="doc_markdown_reader">Markdown Reader</string>

@@ -58,3 +58,20 @@ fun getNonConflictingFile(destDir: File, fileName: String): File {
     }
     return candidate
 }
+
+/**
+ * Returns a non-conflicting folder [File] inside [destDir] by appending ` (1)`, ` (2)`, etc.
+ * without splitting on dots (so `archive.v1` becomes `archive.v1 (1)`).
+ */
+fun getNonConflictingFolder(destDir: File, folderName: String): File {
+    val safeName = sanitizeSharedFileName(folderName, fallbackPrefix = "folder")
+    var candidate = File(destDir, safeName)
+    if (!candidate.exists()) return candidate
+
+    var counter = 1
+    while (candidate.exists()) {
+        candidate = File(destDir, "$safeName ($counter)")
+        counter++
+    }
+    return candidate
+}

@@ -984,6 +984,20 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                                 )
                             }
 
+                            val activeConflict by dev.narayan.rose.filejob.ConflictManager.activeConflict.collectAsState()
+                            activeConflict?.let { conflict ->
+                                dev.narayan.rose.filejob.FileConflictDialog(
+                                    conflict = conflict,
+                                    onDecision = { action, applyToAll ->
+                                        dev.narayan.rose.filejob.ConflictManager.submitDecision(
+                                            conflictId = conflict.id,
+                                            action = action,
+                                            applyToAll = applyToAll
+                                        )
+                                    }
+                                )
+                            }
+
                             // Fast jobs (Delete/Recycle/Restore): small clean bottom popup with accurate progress bar
                             androidx.compose.animation.AnimatedVisibility(
                                 visible = fastJobs.isNotEmpty(),
@@ -1086,6 +1100,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                                 !showNotificationPrimer &&
                                 viewModel.passphrasePromptItem == null &&
                                 viewModel.operationFailureReport == null &&
+                                activeConflict == null &&
                                 viewModel.pendingSafPath == null &&
                                 viewModel.pendingShizukuPath == null &&
                                 viewModel.propertiesFile == null &&

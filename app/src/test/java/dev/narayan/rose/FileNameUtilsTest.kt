@@ -45,4 +45,17 @@ class FileNameUtilsTest {
         assertEquals(dir.canonicalPath, traversal.parentFile?.canonicalPath)
         assertEquals("evil.txt", traversal.name)
     }
+
+    @Test
+    fun getNonConflictingFolder_appendsCounterWithoutSplittingDots() {
+        val dir = tempFolder.newFolder("dest_folders")
+        File(dir, "backup.v1").mkdirs()
+
+        val firstCopy = getNonConflictingFolder(dir, "backup.v1")
+        assertEquals("backup.v1 (1)", firstCopy.name)
+        firstCopy.mkdirs()
+
+        val secondCopy = getNonConflictingFolder(dir, "backup.v1")
+        assertEquals("backup.v1 (2)", secondCopy.name)
+    }
 }

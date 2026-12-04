@@ -69,6 +69,7 @@ object JobManager {
         synchronized(pauseLock) {
             pauseLock.notifyAll()
         }
+        ConflictManager.cancelForJob(jobId)
         _activeJobs.update { current -> current - jobId }
     }
 

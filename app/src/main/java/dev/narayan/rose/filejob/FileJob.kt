@@ -92,10 +92,16 @@ object FileOperationRunner {
                             startAsyncBatchStatsCalculation(appContext, type.sources, job, type.targetDir.toString())
                         }
 
+                        val conflictSession = ConflictSession(
+                            jobId = job.id,
+                            operationLabel = appContext.getString(dev.narayan.rose.R.string.job_op_copy)
+                        )
+
                         type.sources.forEach { source ->
                             if (JobManager.isCancelled(job.id)) throw java.io.InterruptedIOException("Cancelled")
 
-                            if (isDirectory(appContext, source.path) && SafManager.isSubdirectoryOrSame(type.targetDir.toString(), source.path)) {
+                            val sourceIsDir = isDirectory(appContext, source.path)
+                            if (sourceIsDir && SafManager.isSubdirectoryOrSame(type.targetDir.toString(), source.path)) {
                                 throw IllegalArgumentException("Cannot copy a directory into itself or its subdirectories: ${source.displayName}")
                             }
 
@@ -103,11 +109,38 @@ object FileOperationRunner {
                             onProgress(job)
                             JobManager.updateJob(job)
 
-                            val target = getNonConflictingTarget(appContext, type.targetDir, source.displayName, sourcePath = source.path, isCopy = true)
+                            val resolved = resolveTargetWithConflict(
+                                context = appContext,
+                                targetDir = type.targetDir,
+                                displayName = source.displayName,
+                                sourcePath = source.path,
+                                knownIsDir = sourceIsDir,
+                                knownSize = null,
+                                isCopy = true,
+                                conflictSession = conflictSession,
+                                job = job,
+                                onProgress = {
+                                    onProgress(it)
+                                    JobManager.updateJob(it)
+                                }
+                            )
+                            if (resolved.skip) {
+                                return@forEach
+                            }
+
+                            val target = resolved.target
                             synchronized(job.createdPaths) {
                                 job.createdPaths.add(target.toString())
                             }
-                            val success = copyRecursive(appContext, source.path, target, job) {
+                            val success = copyRecursive(
+                                context = appContext,
+                                sourcePath = source.path,
+                                target = target,
+                                job = job,
+                                knownIsDir = sourceIsDir,
+                                conflictSession = conflictSession,
+                                checkChildConflicts = resolved.existingAlreadyDir
+                            ) {
                                 onProgress(it)
                                 JobManager.updateJob(it)
                             }
@@ -139,10 +172,16 @@ object FileOperationRunner {
                             startAsyncBatchStatsCalculation(appContext, type.sources, job, if (hasCrossVolume) targetDirStr else null)
                         }
 
+                        val conflictSession = ConflictSession(
+                            jobId = job.id,
+                            operationLabel = appContext.getString(dev.narayan.rose.R.string.job_op_move)
+                        )
+
                         type.sources.forEach { source ->
                             if (JobManager.isCancelled(job.id)) throw java.io.InterruptedIOException("Cancelled")
 
-                            if (isDirectory(appContext, source.path) && SafManager.isSubdirectoryOrSame(type.targetDir.toString(), source.path)) {
+                            val sourceIsDir = isDirectory(appContext, source.path)
+                            if (sourceIsDir && SafManager.isSubdirectoryOrSame(type.targetDir.toString(), source.path)) {
                                 throw IllegalArgumentException("Cannot move a directory into itself or its subdirectories: ${source.displayName}")
                             }
 
@@ -150,7 +189,26 @@ object FileOperationRunner {
                             onProgress(job)
                             JobManager.updateJob(job)
 
-                            val target = getNonConflictingTarget(appContext, type.targetDir, source.displayName, sourcePath = source.path, isCopy = false)
+                            val resolved = resolveTargetWithConflict(
+                                context = appContext,
+                                targetDir = type.targetDir,
+                                displayName = source.displayName,
+                                sourcePath = source.path,
+                                knownIsDir = sourceIsDir,
+                                knownSize = null,
+                                isCopy = false,
+                                conflictSession = conflictSession,
+                                job = job,
+                                onProgress = {
+                                    onProgress(it)
+                                    JobManager.updateJob(it)
+                                }
+                            )
+                            if (resolved.skip) {
+                                return@forEach
+                            }
+
+                            val target = resolved.target
 
                             // If same file, skip
                             if (source.path == target.toString() || SafManager.isSamePath(source.path, target.toString())) {
@@ -162,7 +220,14 @@ object FileOperationRunner {
                                 job.createdPaths.add(target.toString())
                             }
 
-                            val success = moveRecursive(appContext, source.path, target, job) {
+                            val success = moveRecursive(
+                                context = appContext,
+                                sourcePath = source.path,
+                                target = target,
+                                job = job,
+                                conflictSession = conflictSession,
+                                checkChildConflicts = resolved.existingAlreadyDir
+                            ) {
                                 onProgress(it)
                                 JobManager.updateJob(it)
                             }
@@ -450,7 +515,7 @@ object FileOperationRunner {
                         onProgress(job)
                         JobManager.updateJob(job)
 
-                        val success = extractRecursive(type.source, type.targetDir, job) {
+                        val success = extractRecursive(appContext, type.source, type.targetDir, job) {
                             onProgress(it)
                             JobManager.updateJob(it)
                         }
@@ -458,8 +523,13 @@ object FileOperationRunner {
                             if (JobManager.isCancelled(job.id)) throw java.io.InterruptedIOException("Cancelled")
                             throw Exception("Failed to extract archive. Check if storage is full or archive is corrupted.")
                         }
-                        touchedPaths.add(type.targetDir.toString())
-                        job.processedItems++
+                        val created = synchronized(job.createdPaths) { job.createdPaths.toList() }
+                        if (created.isNotEmpty()) {
+                            touchedPaths.addAll(created)
+                        } else {
+                            touchedPaths.add(type.targetDir.toString())
+                        }
+                        if (job.processedItems == 0) job.processedItems++
                     }
                     is FileJobType.Compress -> {
                         if (JobManager.isCancelled(job.id)) throw java.io.InterruptedIOException("Cancelled")
@@ -739,14 +809,251 @@ object FileOperationRunner {
         }
     }
 
-    private fun getNonConflictingTarget(context: Context, targetDir: Path, displayName: String, sourcePath: String? = null, isCopy: Boolean = false): Path {
+    private data class ItemMetadata(
+        val isDirectory: Boolean,
+        val size: Long?,
+        val lastModified: Long?
+    )
+
+    private data class ResolvedTarget(
+        val target: Path,
+        val skip: Boolean,
+        val existingAlreadyDir: Boolean
+    )
+
+    private fun sanitizeTargetLeaf(displayName: String): String {
         val rawLeaf = displayName.replace('\\', '/').substringAfterLast('/').trim()
-        val safeDisplayName = if (rawLeaf.isEmpty() || rawLeaf == "." || rawLeaf == "..") {
+        return if (rawLeaf.isEmpty() || rawLeaf == "." || rawLeaf == "..") {
             "file_${System.currentTimeMillis()}"
         } else {
             rawLeaf
         }
-        val lastDot = safeDisplayName.lastIndexOf('.')
+    }
+
+    private fun resolveChildPath(targetDir: Path, childName: String): Path {
+        val targetDirStr = SafManager.normalizeSafPath(targetDir.toString())
+        return if (SafManager.isSafUri(targetDirStr)) {
+            Paths.get("${targetDirStr.trimEnd('/')}/$childName")
+        } else {
+            targetDir.resolve(childName)
+        }
+    }
+
+    private fun inspectItemMetadata(context: Context, path: String, knownIsDir: Boolean? = null, knownSize: Long? = null): ItemMetadata {
+        val norm = SafManager.normalizeSafPath(path)
+        if ((norm == "/" || dev.narayan.rose.RootManager.isRootPath(norm)) && dev.narayan.rose.RootManager.isRootAvailable()) {
+            val isDir = knownIsDir ?: dev.narayan.rose.RootManager.isDirectory(norm)
+            val sz = if (isDir) null else (knownSize ?: dev.narayan.rose.RootManager.getFileSize(norm))
+            return ItemMetadata(isDir, sz, null)
+        }
+        if (SafManager.isSafUri(norm)) {
+            val doc = SafManager.getDocumentFile(context, norm)
+            val isDir = knownIsDir ?: (doc?.isDirectory == true)
+            val sz = if (isDir) null else (knownSize ?: doc?.length()?.takeIf { it > 0L } ?: SafManager.getReliableSize(context, norm))
+            val lm = doc?.lastModified()?.takeIf { it > 0L }
+            return ItemMetadata(isDir, sz, lm)
+        }
+        if (SafManager.isRestrictedPath(norm)) {
+            if (dev.narayan.rose.ShizukuManager.isAvailable() && dev.narayan.rose.ShizukuManager.hasPermission()) {
+                val isDir = knownIsDir ?: isDirectory(context, norm)
+                val sz = if (isDir) null else (knownSize ?: dev.narayan.rose.ShizukuManager.getFileSize(norm))
+                return ItemMetadata(isDir, sz, null)
+            }
+            val doc = SafManager.getDocumentFile(context, norm)
+            val isDir = knownIsDir ?: (doc?.isDirectory == true)
+            val sz = if (isDir) null else (knownSize ?: doc?.length())
+            val lm = doc?.lastModified()?.takeIf { it > 0L }
+            return ItemMetadata(isDir, sz, lm)
+        }
+        val f = java.io.File(norm)
+        val isLink = dev.narayan.rose.isSymbolicLink(f)
+        val isDir = knownIsDir ?: (!isLink && f.isDirectory)
+        val sz = if (isDir || isLink) null else (knownSize ?: f.length())
+        val lm = f.lastModified().takeIf { it > 0L }
+        return ItemMetadata(isDir, sz, lm)
+    }
+
+    private fun deletePathForReplace(context: Context, path: String) {
+        val norm = SafManager.normalizeSafPath(path)
+        if ((norm == "/" || dev.narayan.rose.RootManager.isRootPath(norm)) && dev.narayan.rose.RootManager.isRootAvailable()) {
+            dev.narayan.rose.RootManager.delete(norm)
+            return
+        }
+        if (SafManager.isSafUri(norm) || SafManager.isRestrictedPath(norm)) {
+            if (!SafManager.isSafUri(norm) && dev.narayan.rose.ShizukuManager.isAvailable() && dev.narayan.rose.ShizukuManager.hasPermission()) {
+                val clean = dev.narayan.rose.ShizukuManager.normalize(norm)
+                dev.narayan.rose.ShizukuManager.runCommandSync("rm -rf ${dev.narayan.rose.ShizukuManager.shellEscape(clean)}")
+            } else {
+                SafManager.delete(context, norm)
+            }
+            return
+        }
+        deletePathRecursively(Paths.get(norm))
+    }
+
+    private fun deletePathRecursively(path: Path) {
+        val file = path.toFile()
+        if (!dev.narayan.rose.isSymbolicLink(file) && file.isDirectory) {
+            file.listFiles()?.forEach { child ->
+                deletePathRecursively(child.toPath())
+            }
+        }
+        try {
+            Files.deleteIfExists(path)
+        } catch (_: Exception) {
+            file.delete()
+        }
+    }
+
+    private fun advanceProgressForSkipped(
+        context: Context,
+        sourcePath: String?,
+        knownIsDir: Boolean?,
+        knownSize: Long?,
+        job: FileJob,
+        onProgress: ((FileJob) -> Unit)?
+    ) {
+        job.processedItems++
+        val isDir = knownIsDir ?: (sourcePath != null && isDirectory(context, sourcePath))
+        if (!isDir && sourcePath != null) {
+            val sz = knownSize ?: inspectItemMetadata(context, sourcePath, isDir, null).size ?: 0L
+            if (sz > 0L) {
+                job.processedBytes += sz
+            }
+        }
+        if (job.totalBytes > 0L) {
+            job.progress = (job.processedBytes.toFloat() / job.totalBytes).coerceIn(0f, 1f)
+        } else if (job.totalItems > 0) {
+            job.progress = (job.processedItems.toFloat() / job.totalItems).coerceIn(0f, 1f)
+        }
+        onProgress?.invoke(job)
+    }
+
+    private fun resolveTargetWithConflict(
+        context: Context,
+        targetDir: Path,
+        displayName: String,
+        sourcePath: String,
+        knownIsDir: Boolean? = null,
+        knownSize: Long? = null,
+        isCopy: Boolean,
+        conflictSession: ConflictSession,
+        job: FileJob,
+        onProgress: ((FileJob) -> Unit)?
+    ): ResolvedTarget {
+        val safeDisplayName = sanitizeTargetLeaf(displayName)
+        val defaultTarget = resolveChildPath(targetDir, safeDisplayName)
+        val defaultTargetStr = SafManager.normalizeSafPath(defaultTarget.toString())
+
+        if (!isCopy && (sourcePath == defaultTargetStr || SafManager.isSamePath(sourcePath, defaultTargetStr))) {
+            advanceProgressForSkipped(context, sourcePath, knownIsDir, knownSize, job, onProgress)
+            return ResolvedTarget(defaultTarget, skip = true, existingAlreadyDir = false)
+        }
+
+        val targetDirStr = SafManager.normalizeSafPath(targetDir.toString())
+        val isSaf = SafManager.isSafUri(targetDirStr)
+        val existingSafItem = if (isSaf) {
+            runCatching {
+                SafManager.listFiles(context, targetDirStr).firstOrNull { it.name.equals(safeDisplayName, ignoreCase = true) }
+            }.getOrNull()
+        } else null
+
+        val targetExists = if (isSaf) {
+            existingSafItem != null
+        } else {
+            checkExists(context, defaultTargetStr)
+        }
+
+        if (!targetExists) {
+            return ResolvedTarget(defaultTarget, skip = false, existingAlreadyDir = false)
+        }
+
+        val incomingMeta = inspectItemMetadata(context, sourcePath, knownIsDir, knownSize)
+        val existingMeta = if (existingSafItem != null) {
+            ItemMetadata(
+                isDirectory = existingSafItem.isDirectory,
+                size = if (existingSafItem.isDirectory) null else existingSafItem.size,
+                lastModified = existingSafItem.lastModified.takeIf { it > 0L }
+            )
+        } else {
+            inspectItemMetadata(context, defaultTargetStr)
+        }
+
+        val isSameAsSource = isCopy && (sourcePath == defaultTargetStr || SafManager.isSamePath(sourcePath, defaultTargetStr))
+        val targetDirDisplay = if (isSaf) {
+            targetDirStr.substringAfterLast('/').ifEmpty { targetDirStr }
+        } else {
+            targetDir.toString()
+        }
+
+        val action = conflictSession.resolve(
+            fileName = safeDisplayName,
+            targetPath = defaultTargetStr,
+            targetDirDisplay = targetDirDisplay,
+            incomingIsDirectory = incomingMeta.isDirectory,
+            incomingSize = incomingMeta.size,
+            incomingLastModified = incomingMeta.lastModified,
+            existingIsDirectory = existingMeta.isDirectory,
+            existingSize = existingMeta.size,
+            existingLastModified = existingMeta.lastModified,
+            canReplace = !isSameAsSource
+        )
+
+        return when (action) {
+            ConflictAction.CANCEL -> {
+                JobManager.cancelJob(job.id)
+                throw java.io.InterruptedIOException("Cancelled")
+            }
+            ConflictAction.SKIP -> {
+                advanceProgressForSkipped(context, sourcePath, incomingMeta.isDirectory, incomingMeta.size, job, onProgress)
+                ResolvedTarget(defaultTarget, skip = true, existingAlreadyDir = false)
+            }
+            ConflictAction.KEEP_BOTH -> {
+                val unique = getNonConflictingTarget(
+                    context = context,
+                    targetDir = targetDir,
+                    displayName = safeDisplayName,
+                    sourcePath = sourcePath,
+                    isCopy = isCopy,
+                    isDirectory = incomingMeta.isDirectory
+                )
+                ResolvedTarget(unique, skip = false, existingAlreadyDir = false)
+            }
+            ConflictAction.REPLACE -> {
+                if (incomingMeta.isDirectory && existingMeta.isDirectory) {
+                    ResolvedTarget(defaultTarget, skip = false, existingAlreadyDir = true)
+                } else {
+                    if (incomingMeta.isDirectory != existingMeta.isDirectory) {
+                        val deletePath = existingSafItem?.file?.path ?: defaultTargetStr
+                        deletePathForReplace(context, deletePath)
+                    } else if (existingSafItem != null) {
+                        deletePathForReplace(context, existingSafItem.file.path)
+                    } else if (SafManager.isRestrictedPath(defaultTargetStr) &&
+                        (!dev.narayan.rose.ShizukuManager.isAvailable() || !dev.narayan.rose.ShizukuManager.hasPermission())
+                    ) {
+                        deletePathForReplace(context, defaultTargetStr)
+                    } else if (!SafManager.isRestrictedPath(defaultTargetStr) &&
+                        !dev.narayan.rose.RootManager.isRootPath(defaultTargetStr) &&
+                        dev.narayan.rose.isSymbolicLink(java.io.File(defaultTargetStr))
+                    ) {
+                        Files.deleteIfExists(defaultTarget)
+                    }
+                    ResolvedTarget(defaultTarget, skip = false, existingAlreadyDir = false)
+                }
+            }
+        }
+    }
+
+    private fun getNonConflictingTarget(
+        context: Context,
+        targetDir: Path,
+        displayName: String,
+        sourcePath: String? = null,
+        isCopy: Boolean = false,
+        isDirectory: Boolean = false
+    ): Path {
+        val safeDisplayName = sanitizeTargetLeaf(displayName)
+        val lastDot = if (isDirectory) -1 else safeDisplayName.lastIndexOf('.')
         val (name, ext) = if (lastDot > 0 && !safeDisplayName.startsWith(".")) {
             safeDisplayName.substring(0, lastDot) to safeDisplayName.substring(lastDot)
         } else {
@@ -757,22 +1064,17 @@ object FileOperationRunner {
         val isSaf = SafManager.isSafUri(targetDirStr)
 
         fun resolveCandidate(candidateName: String): Path {
-            return if (isSaf) {
-                val cleanBase = targetDirStr.trimEnd('/')
-                Paths.get("$cleanBase/$candidateName")
-            } else {
-                targetDir.resolve(candidateName)
-            }
+            return resolveChildPath(targetDir, candidateName)
         }
+
+        val existingSafNames = if (isSaf) {
+            runCatching { SafManager.listFiles(context, targetDirStr).map { it.name.lowercase() }.toSet() }.getOrNull()
+        } else null
 
         fun existsCandidate(candidatePath: Path, candidateName: String): Boolean {
             val candidatePathStr = SafManager.normalizeSafPath(candidatePath.toString())
-            return if (isSaf) {
-                try {
-                    SafManager.listFiles(context, targetDirStr).any { it.name.equals(candidateName, ignoreCase = true) }
-                } catch (e: Exception) {
-                    checkExists(context, candidatePathStr)
-                }
+            return if (isSaf && existingSafNames != null) {
+                candidateName.lowercase() in existingSafNames
             } else {
                 checkExists(context, candidatePathStr)
             }
@@ -1151,6 +1453,8 @@ object FileOperationRunner {
         job: FileJob? = null,
         knownIsDir: Boolean? = null,
         knownSize: Long? = null,
+        conflictSession: ConflictSession? = null,
+        checkChildConflicts: Boolean = false,
         onProgress: ((FileJob) -> Unit)? = null
     ): Boolean {
         if (job != null) {
@@ -1462,16 +1766,45 @@ object FileOperationRunner {
             children.forEach { child ->
                 if (job != null && JobManager.isCancelled(job.id)) return false
                 job?.currentFileName = child.name
-                val childTarget = target.resolve(child.name)
-                copyRecursive(
-                    context = context,
-                    sourcePath = child.path,
-                    target = childTarget,
-                    job = job,
-                    knownIsDir = child.isDirectory,
-                    knownSize = child.size,
-                    onProgress = onProgress
-                )
+                if (checkChildConflicts && conflictSession != null && job != null) {
+                    val resolved = resolveTargetWithConflict(
+                        context = context,
+                        targetDir = target,
+                        displayName = child.name,
+                        sourcePath = child.path,
+                        knownIsDir = child.isDirectory,
+                        knownSize = child.size,
+                        isCopy = true,
+                        conflictSession = conflictSession,
+                        job = job,
+                        onProgress = onProgress
+                    )
+                    if (resolved.skip) return@forEach
+                    copyRecursive(
+                        context = context,
+                        sourcePath = child.path,
+                        target = resolved.target,
+                        job = job,
+                        knownIsDir = child.isDirectory,
+                        knownSize = child.size,
+                        conflictSession = conflictSession,
+                        checkChildConflicts = resolved.existingAlreadyDir,
+                        onProgress = onProgress
+                    )
+                } else {
+                    val childTarget = resolveChildPath(target, child.name)
+                    copyRecursive(
+                        context = context,
+                        sourcePath = child.path,
+                        target = childTarget,
+                        job = job,
+                        knownIsDir = child.isDirectory,
+                        knownSize = child.size,
+                        conflictSession = conflictSession,
+                        checkChildConflicts = false,
+                        onProgress = onProgress
+                    )
+                }
             }
             return true
         } else {
@@ -1697,7 +2030,15 @@ object FileOperationRunner {
         return if (pkg.isNotBlank()) pkg else null
     }
 
-    private fun moveRecursive(context: Context, sourcePath: String, target: Path, job: FileJob? = null, onProgress: ((FileJob) -> Unit)? = null): Boolean {
+    private fun moveRecursive(
+        context: Context,
+        sourcePath: String,
+        target: Path,
+        job: FileJob? = null,
+        conflictSession: ConflictSession? = null,
+        checkChildConflicts: Boolean = false,
+        onProgress: ((FileJob) -> Unit)? = null
+    ): Boolean {
         if (job != null) {
             if (JobManager.isCancelled(job.id)) return false
             try {
@@ -1708,9 +2049,56 @@ object FileOperationRunner {
         }
 
         val targetPath = SafManager.normalizeSafPath(target.toString())
-        if (isDirectory(context, sourcePath) && SafManager.isSubdirectoryOrSame(targetPath, sourcePath)) {
+        val sourceIsDir = isDirectory(context, sourcePath)
+        if (sourceIsDir && SafManager.isSubdirectoryOrSame(targetPath, sourcePath)) {
             return false
         }
+
+        if (sourceIsDir && (checkChildConflicts || checkExists(context, targetPath))) {
+            val children = listChildren(context, sourcePath)
+            var hadSkippedOrFailed = false
+            children.forEach { child ->
+                if (job != null && JobManager.isCancelled(job.id)) return false
+                job?.currentFileName = child.name
+                if (conflictSession != null && job != null) {
+                    val resolved = resolveTargetWithConflict(
+                        context = context,
+                        targetDir = target,
+                        displayName = child.name,
+                        sourcePath = child.path,
+                        knownIsDir = child.isDirectory,
+                        knownSize = child.size,
+                        isCopy = false,
+                        conflictSession = conflictSession,
+                        job = job,
+                        onProgress = onProgress
+                    )
+                    if (resolved.skip) {
+                        hadSkippedOrFailed = true
+                        return@forEach
+                    }
+                    val childOk = moveRecursive(
+                        context = context,
+                        sourcePath = child.path,
+                        target = resolved.target,
+                        job = job,
+                        conflictSession = conflictSession,
+                        checkChildConflicts = resolved.existingAlreadyDir,
+                        onProgress = onProgress
+                    )
+                    if (!childOk) hadSkippedOrFailed = true
+                } else {
+                    val childTarget = resolveChildPath(target, child.name)
+                    val childOk = moveRecursive(context, child.path, childTarget, job, onProgress = onProgress)
+                    if (!childOk) hadSkippedOrFailed = true
+                }
+            }
+            if (!hadSkippedOrFailed && job?.failedItems?.isEmpty() != false && listChildren(context, sourcePath).isEmpty()) {
+                deleteRecursive(context, Paths.get(sourcePath), null, null)
+            }
+            return true
+        }
+
         val sourceRestricted = SafManager.isRestrictedPath(sourcePath)
         val targetRestricted = SafManager.isRestrictedPath(targetPath)
 
@@ -1983,11 +2371,10 @@ object FileOperationRunner {
         cleanSource(sourcePath)
     }
 
-    private fun extractRecursive(sourceZip: Path, targetDir: Path, job: FileJob, onProgress: (FileJob) -> Unit): Boolean {
+    private fun extractRecursive(context: Context, sourceZip: Path, targetDir: Path, job: FileJob, onProgress: (FileJob) -> Unit): Boolean {
         val createdEntries = mutableListOf<Path>()
         try {
             val file = sourceZip.toFile()
-            if (!Files.exists(targetDir)) Files.createDirectories(targetDir)
 
             val extractType = job.type as? FileJobType.Extract
             val entriesToExtract = extractType?.entries
@@ -2014,27 +2401,234 @@ object FileOperationRunner {
             job.processedItems = 0
             job.processedBytes = 0L
 
+            val conflictSession = ConflictSession(
+                jobId = job.id,
+                operationLabel = context.getString(dev.narayan.rose.R.string.job_op_extraction)
+            )
+
+            var effectiveTargetDir = targetDir
+            if (entriesToExtract == null && Files.exists(effectiveTargetDir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                val targetIsDir = Files.isDirectory(effectiveTargetDir, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                val shouldPromptFolder = if (targetIsDir) {
+                    Files.list(effectiveTargetDir).use { it.findFirst().isPresent }
+                } else {
+                    true
+                }
+                if (shouldPromptFolder) {
+                    val existingSize = if (targetIsDir) null else runCatching { Files.size(effectiveTargetDir) }.getOrNull()
+                    val existingMtime = runCatching { Files.getLastModifiedTime(effectiveTargetDir).toMillis() }.getOrNull()
+                    val action = conflictSession.resolve(
+                        fileName = effectiveTargetDir.fileName?.toString() ?: file.nameWithoutExtension,
+                        targetPath = effectiveTargetDir.toString(),
+                        targetDirDisplay = effectiveTargetDir.parent?.toString() ?: effectiveTargetDir.toString(),
+                        incomingIsDirectory = true,
+                        incomingSize = declaredBytes.takeIf { it > 0L },
+                        incomingLastModified = file.lastModified().takeIf { it > 0L },
+                        existingIsDirectory = targetIsDir,
+                        existingSize = existingSize,
+                        existingLastModified = existingMtime,
+                        canReplace = true
+                    )
+                    when (action) {
+                        ConflictAction.CANCEL -> {
+                            JobManager.cancelJob(job.id)
+                            throw java.io.InterruptedIOException("Cancelled")
+                        }
+                        ConflictAction.SKIP -> {
+                            job.processedItems = job.totalItems
+                            job.processedBytes = job.totalBytes
+                            job.progress = 1f
+                            onProgress(job)
+                            return true
+                        }
+                        ConflictAction.KEEP_BOTH -> {
+                            val parentDir = effectiveTargetDir.parent?.toFile()
+                            if (parentDir != null) {
+                                effectiveTargetDir = dev.narayan.rose.getNonConflictingFolder(
+                                    parentDir,
+                                    effectiveTargetDir.fileName?.toString() ?: file.nameWithoutExtension
+                                ).toPath()
+                            }
+                        }
+                        ConflictAction.REPLACE -> {
+                            if (!targetIsDir) {
+                                Files.deleteIfExists(effectiveTargetDir)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!Files.exists(effectiveTargetDir)) Files.createDirectories(effectiveTargetDir)
+
+            val entryMetaByName = HashMap<String, dev.narayan.rose.RoseArchiveEntry>(filteredEntries.size * 2)
+            filteredEntries.forEach { e ->
+                val clean = e.name.trimStart('/')
+                entryMetaByName[clean] = e
+                entryMetaByName[clean.trimEnd('/')] = e
+            }
+
             val targetSet = if (entriesToExtract != null) filteredEntries.map { it.name }.toSet() else null
             val archiveSize = file.length().coerceAtLeast(1L)
             var actualWrittenBytes = 0L
+            val skippedDirPrefixes = mutableSetOf<String>()
+            val renamedDirPrefixes = linkedMapOf<String, String>()
+            val topLevelCreated = linkedSetOf<String>()
+
+            fun remapEntryName(rawName: String): String {
+                val matchingPrefix = renamedDirPrefixes.keys
+                    .filter { rawName == it.trimEnd('/') || rawName.startsWith(it) }
+                    .maxByOrNull { it.length }
+                if (matchingPrefix == null) return rawName
+                val replacement = renamedDirPrefixes[matchingPrefix] ?: return rawName
+                return if (rawName == matchingPrefix.trimEnd('/')) {
+                    replacement.trimEnd('/')
+                } else {
+                    replacement + rawName.removePrefix(matchingPrefix)
+                }
+            }
 
             dev.narayan.rose.ArchiveManager.extractAll(file, passphrase) { name, isDirectory, copyTask ->
-                if (JobManager.isCancelled(job.id)) return@extractAll
+                if (JobManager.isCancelled(job.id)) throw java.io.InterruptedIOException("Cancelled")
                 if (targetSet != null && name !in targetSet) return@extractAll
 
-                val entryFile = targetDir.resolve(name).normalize()
-                if (!entryFile.startsWith(targetDir)) return@extractAll
+                val cleanName = name.trimStart('/')
+                val entryInfo = entryMetaByName[cleanName] ?: entryMetaByName[cleanName.trimEnd('/')]
+                val entrySize = if (isDirectory) 0L else (entryInfo?.size?.coerceAtLeast(0L) ?: 0L)
+                val entryMtime = entryInfo?.lastModified?.takeIf { it > 0L }
+
+                if (skippedDirPrefixes.any { cleanName == it.trimEnd('/') || cleanName.startsWith(it) }) {
+                    job.processedItems++
+                    job.processedBytes += entrySize
+                    if (job.totalBytes > 0L) {
+                        job.progress = (job.processedBytes.toFloat() / job.totalBytes).coerceIn(0f, 1f)
+                    }
+                    job.currentFileName = cleanName.substringAfterLast('/')
+                    onProgress(job)
+                    return@extractAll
+                }
+
+                val mappedName = remapEntryName(cleanName)
+                val entryFile = effectiveTargetDir.resolve(mappedName).normalize()
+                if (!entryFile.startsWith(effectiveTargetDir)) return@extractAll
 
                 if (isDirectory) {
-                    if (!Files.exists(entryFile)) {
+                    if (Files.exists(entryFile, java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+                        !Files.isDirectory(entryFile, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                    ) {
+                        val existingSize = runCatching { Files.size(entryFile) }.getOrNull()
+                        val existingMtime = runCatching { Files.getLastModifiedTime(entryFile).toMillis() }.getOrNull()
+                        val action = conflictSession.resolve(
+                            fileName = entryFile.fileName?.toString() ?: cleanName.trimEnd('/'),
+                            targetPath = entryFile.toString(),
+                            targetDirDisplay = entryFile.parent?.toString() ?: effectiveTargetDir.toString(),
+                            incomingIsDirectory = true,
+                            incomingSize = null,
+                            incomingLastModified = entryMtime,
+                            existingIsDirectory = false,
+                            existingSize = existingSize,
+                            existingLastModified = existingMtime,
+                            canReplace = true
+                        )
+                        when (action) {
+                            ConflictAction.CANCEL -> {
+                                JobManager.cancelJob(job.id)
+                                throw java.io.InterruptedIOException("Cancelled")
+                            }
+                            ConflictAction.SKIP -> {
+                                skippedDirPrefixes.add(cleanName.trimEnd('/') + "/")
+                                job.processedItems++
+                                job.currentFileName = cleanName.substringAfterLast('/')
+                                onProgress(job)
+                                return@extractAll
+                            }
+                            ConflictAction.KEEP_BOTH -> {
+                                val parentDir = entryFile.parent?.toFile() ?: effectiveTargetDir.toFile()
+                                val uniqueDir = dev.narayan.rose.getNonConflictingFolder(
+                                    parentDir,
+                                    entryFile.fileName?.toString() ?: "folder"
+                                ).toPath()
+                                val oldPrefix = cleanName.trimEnd('/') + "/"
+                                val newPrefix = effectiveTargetDir.relativize(uniqueDir).toString()
+                                    .replace('\\', '/').trimEnd('/') + "/"
+                                renamedDirPrefixes[oldPrefix] = newPrefix
+                                Files.createDirectories(uniqueDir)
+                                createdEntries.add(uniqueDir)
+                            }
+                            ConflictAction.REPLACE -> {
+                                Files.deleteIfExists(entryFile)
+                                Files.createDirectories(entryFile)
+                                createdEntries.add(entryFile)
+                            }
+                        }
+                    } else if (!Files.exists(entryFile)) {
                         Files.createDirectories(entryFile)
                         createdEntries.add(entryFile)
                     }
                 } else {
-                    if (entryFile.parent != null) Files.createDirectories(entryFile.parent)
-                    val existedBefore = Files.exists(entryFile)
-                    if (!existedBefore) createdEntries.add(entryFile)
-                    Files.newOutputStream(entryFile).use { output ->
+                    if (entryFile.parent != null && !Files.exists(entryFile.parent)) {
+                        Files.createDirectories(entryFile.parent)
+                    }
+                    var destEntryFile = entryFile
+                    if (Files.exists(destEntryFile, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                        val existingIsDir = Files.isDirectory(destEntryFile, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                        val existingSize = if (existingIsDir) null else runCatching { Files.size(destEntryFile) }.getOrNull()
+                        val existingMtime = runCatching { Files.getLastModifiedTime(destEntryFile).toMillis() }.getOrNull()
+                        val action = conflictSession.resolve(
+                            fileName = destEntryFile.fileName?.toString() ?: cleanName.substringAfterLast('/'),
+                            targetPath = destEntryFile.toString(),
+                            targetDirDisplay = destEntryFile.parent?.toString() ?: effectiveTargetDir.toString(),
+                            incomingIsDirectory = false,
+                            incomingSize = entrySize.takeIf { it > 0L },
+                            incomingLastModified = entryMtime,
+                            existingIsDirectory = existingIsDir,
+                            existingSize = existingSize,
+                            existingLastModified = existingMtime,
+                            canReplace = true
+                        )
+                        when (action) {
+                            ConflictAction.CANCEL -> {
+                                JobManager.cancelJob(job.id)
+                                throw java.io.InterruptedIOException("Cancelled")
+                            }
+                            ConflictAction.SKIP -> {
+                                job.processedItems++
+                                job.processedBytes += entrySize
+                                if (job.totalBytes > 0L) {
+                                    job.progress = (job.processedBytes.toFloat() / job.totalBytes).coerceIn(0f, 1f)
+                                }
+                                job.currentFileName = cleanName.substringAfterLast('/')
+                                onProgress(job)
+                                return@extractAll
+                            }
+                            ConflictAction.KEEP_BOTH -> {
+                                val parentDir = destEntryFile.parent?.toFile() ?: effectiveTargetDir.toFile()
+                                destEntryFile = dev.narayan.rose.getNonConflictingFile(
+                                    parentDir,
+                                    destEntryFile.fileName?.toString() ?: "file"
+                                ).toPath()
+                            }
+                            ConflictAction.REPLACE -> {
+                                if (existingIsDir) {
+                                    deletePathRecursively(destEntryFile)
+                                } else if (dev.narayan.rose.isSymbolicLink(destEntryFile)) {
+                                    Files.deleteIfExists(destEntryFile)
+                                }
+                            }
+                        }
+                    }
+
+                    val existedBefore = Files.exists(destEntryFile)
+                    if (!existedBefore) createdEntries.add(destEntryFile)
+                    val topSeg = effectiveTargetDir.relativize(destEntryFile).toString()
+                        .replace('\\', '/').substringBefore('/')
+                    if (entriesToExtract == null) {
+                        topLevelCreated.add(effectiveTargetDir.toString())
+                    } else if (topSeg.isNotEmpty()) {
+                        topLevelCreated.add(effectiveTargetDir.resolve(topSeg).toString())
+                    }
+
+                    Files.newOutputStream(destEntryFile).use { output ->
                         var lastProgressUpdate = 0L
                         val progressOutput = object : java.io.OutputStream() {
                             private fun checkExtractionBounds(delta: Int) {
@@ -2071,9 +2665,16 @@ object FileOperationRunner {
                     }
                 }
                 job.processedItems++
-                job.currentFileName = name.substringAfterLast('/')
+                job.currentFileName = cleanName.substringAfterLast('/')
                 onProgress(job)
             }
+            if (entriesToExtract == null && topLevelCreated.isEmpty()) {
+                topLevelCreated.add(effectiveTargetDir.toString())
+            }
+            synchronized(job.createdPaths) {
+                job.createdPaths.addAll(topLevelCreated)
+            }
+            job.completedPaths.addAll(topLevelCreated)
             return true
         } catch (e: Exception) {
             e.printStackTrace()

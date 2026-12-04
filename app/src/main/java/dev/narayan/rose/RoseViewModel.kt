@@ -1377,7 +1377,10 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
                 } else if (!result.success) {
                     withContext(Dispatchers.Main) {
                         val err = result.error ?: ""
-                        if (err.contains("Incorrect password", ignoreCase = true) ||
+                        val isCancelled = err.equals("Cancelled", ignoreCase = true)
+                        if (isCancelled) {
+                            // User-initiated cancellation (e.g. from Progress or Conflict dialog)
+                        } else if (err.contains("Incorrect password", ignoreCase = true) ||
                             err.contains("wrong password", ignoreCase = true) ||
                             err.contains("cen header", ignoreCase = true) ||
                             err.contains("damaged compressed block", ignoreCase = true) ||
@@ -1487,10 +1490,13 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
                     invalidateDirectoryCache(targetPath)
                 }
 
-                val isCurrentFolderAffected = (targetPath != null && ShizukuManager.normalize(targetPath) == ShizukuManager.normalize(currentPath)) ||
+                val normCurrent = ShizukuManager.normalize(currentPath)
+                val isCurrentFolderAffected = (targetPath != null && (
+                        ShizukuManager.normalize(targetPath) == normCurrent ||
+                                ShizukuManager.normalize(File(targetPath).parent ?: "") == normCurrent
+                        )) ||
                         affectedPaths.any { path ->
                             val normParent = ShizukuManager.normalize(File(path).parent ?: "")
-                            val normCurrent = ShizukuManager.normalize(currentPath)
                             normParent == normCurrent
                         }
 
@@ -1499,11 +1505,15 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
                     loadFiles(currentPath, isManualRefresh = true, showLoading = false)
                 }
 
-                if (targetPath != null && ShizukuManager.normalize(targetPath) == ShizukuManager.normalize(currentPath)) {
-                    if (result.createdPaths.isNotEmpty()) {
-                        withContext(Dispatchers.Main) {
-                            highlightPaths(result.createdPaths)
-                        }
+                val shouldHighlightInCurrent = result.createdPaths.isNotEmpty() && (
+                        (targetPath != null && ShizukuManager.normalize(targetPath) == normCurrent) ||
+                                result.createdPaths.any { path ->
+                                    ShizukuManager.normalize(File(path).parent ?: "") == normCurrent
+                                }
+                        )
+                if (shouldHighlightInCurrent) {
+                    withContext(Dispatchers.Main) {
+                        highlightPaths(result.createdPaths)
                     }
                 }
 
@@ -2871,19 +2881,181 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
 
         if (itemsToPaste.isEmpty()) return
 
+        if (targetDir.isEmpty() || categoryFilterType != null) {
+            android.widget.Toast.makeText(getApplication(), R.string.toast_cannot_paste_here, android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        if (currentZipFile != null) {
+            android.widget.Toast.makeText(getApplication(), R.string.toast_cannot_paste_in_archive, android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+
         if (sourceZip != null) {
             val passphrase = if (sourceZip == currentZipFile) cachedZipPassword else null
-            // Zip extraction still handled in ViewModel for now or could be a job too
+            val opLabel = getApplication<Application>().getString(R.string.job_op_copy)
             viewModelScope.launch(Dispatchers.IO) {
-                isLoading = true
+                withContext(Dispatchers.Main) { isLoading = true }
                 val extractedDests = mutableListOf<File>()
+                val conflictSession = dev.narayan.rose.filejob.ConflictSession(operationLabel = opLabel)
                 try {
-                    itemsToPaste.forEach { fileItem ->
-                        val dest = File(targetDir, fileItem.name)
-                        extractEntry(sourceZip, fileItem.zipEntryPath ?: fileItem.name, dest, passphrase)
-                        extractedDests.add(dest)
+                    for (fileItem in itemsToPaste) {
+                        val safeName = sanitizeSharedFileName(fileItem.name)
+                        var actualDest = File(targetDir, safeName)
+                        var checkInnerConflicts = false
+
+                        if (actualDest.exists() || isSymbolicLink(actualDest)) {
+                            val existingIsDir = !isSymbolicLink(actualDest) && actualDest.isDirectory
+                            val action = conflictSession.resolve(
+                                fileName = safeName,
+                                targetPath = actualDest.absolutePath,
+                                targetDirDisplay = targetDir,
+                                incomingIsDirectory = fileItem.isDirectory,
+                                incomingSize = if (fileItem.isDirectory) null else fileItem.size.takeIf { it >= 0L },
+                                incomingLastModified = fileItem.lastModified.takeIf { it > 0L },
+                                existingIsDirectory = existingIsDir,
+                                existingSize = if (existingIsDir) null else actualDest.length(),
+                                existingLastModified = actualDest.lastModified().takeIf { it > 0L },
+                                canReplace = true
+                            )
+                            when (action) {
+                                dev.narayan.rose.filejob.ConflictAction.CANCEL -> break
+                                dev.narayan.rose.filejob.ConflictAction.SKIP -> continue
+                                dev.narayan.rose.filejob.ConflictAction.KEEP_BOTH -> {
+                                    actualDest = if (fileItem.isDirectory) {
+                                        getNonConflictingFolder(File(targetDir), safeName)
+                                    } else {
+                                        getNonConflictingFile(File(targetDir), safeName)
+                                    }
+                                }
+                                dev.narayan.rose.filejob.ConflictAction.REPLACE -> {
+                                    if (fileItem.isDirectory && existingIsDir) {
+                                        checkInnerConflicts = true
+                                    } else if (fileItem.isDirectory != existingIsDir) {
+                                        if (existingIsDir) actualDest.deleteRecursively() else actualDest.delete()
+                                    } else if (isSymbolicLink(actualDest)) {
+                                        actualDest.delete()
+                                    }
+                                }
+                            }
+                        }
+
+                        val entryResolver: ((String, File, Boolean, Long, Long) -> File?)? = if (checkInnerConflicts) {
+                            val skippedPrefixes = mutableSetOf<String>()
+                            val renamedPrefixes = linkedMapOf<String, String>()
+                            val rootDestCanonical = actualDest.canonicalPath
+
+                            fun remapRelative(rel: String): String {
+                                val matching = renamedPrefixes.keys
+                                    .filter { rel == it.trimEnd('/') || rel.startsWith(it) }
+                                    .maxByOrNull { it.length } ?: return rel
+                                val replacement = renamedPrefixes[matching] ?: return rel
+                                return if (rel == matching.trimEnd('/')) {
+                                    replacement.trimEnd('/')
+                                } else {
+                                    replacement + rel.removePrefix(matching)
+                                }
+                            }
+
+                            resolver@{ relativePath, _, isDir, entrySize, entryMtime ->
+                                val cleanRel = relativePath.trimStart('/')
+                                if (skippedPrefixes.any { cleanRel == it.trimEnd('/') || cleanRel.startsWith(it) }) {
+                                    return@resolver null
+                                }
+                                val mappedRel = remapRelative(cleanRel)
+                                val candidate = File(actualDest, mappedRel)
+                                val candidateCanon = candidate.canonicalPath
+                                if (candidateCanon != rootDestCanonical && !candidateCanon.startsWith(rootDestCanonical + File.separator)) {
+                                    return@resolver null
+                                }
+
+                                if (isDir) {
+                                    if ((candidate.exists() || isSymbolicLink(candidate)) && (isSymbolicLink(candidate) || !candidate.isDirectory)) {
+                                        val action = conflictSession.resolve(
+                                            fileName = candidate.name,
+                                            targetPath = candidate.absolutePath,
+                                            targetDirDisplay = candidate.parent ?: actualDest.absolutePath,
+                                            incomingIsDirectory = true,
+                                            incomingSize = null,
+                                            incomingLastModified = entryMtime.takeIf { it > 0L },
+                                            existingIsDirectory = false,
+                                            existingSize = candidate.length(),
+                                            existingLastModified = candidate.lastModified().takeIf { it > 0L },
+                                            canReplace = true
+                                        )
+                                        when (action) {
+                                            dev.narayan.rose.filejob.ConflictAction.CANCEL -> throw java.io.InterruptedIOException("Cancelled")
+                                            dev.narayan.rose.filejob.ConflictAction.SKIP -> {
+                                                skippedPrefixes.add(cleanRel.trimEnd('/') + "/")
+                                                return@resolver null
+                                            }
+                                            dev.narayan.rose.filejob.ConflictAction.KEEP_BOTH -> {
+                                                val parentDir = candidate.parentFile ?: actualDest
+                                                val uniqueDir = getNonConflictingFolder(parentDir, candidate.name)
+                                                val oldPrefix = cleanRel.trimEnd('/') + "/"
+                                                val newRel = uniqueDir.canonicalPath.removePrefix(rootDestCanonical + File.separator)
+                                                    .replace('\\', '/').trimEnd('/') + "/"
+                                                renamedPrefixes[oldPrefix] = newRel
+                                                return@resolver uniqueDir
+                                            }
+                                            dev.narayan.rose.filejob.ConflictAction.REPLACE -> {
+                                                candidate.delete()
+                                            }
+                                        }
+                                    }
+                                    candidate
+                                } else {
+                                    if (candidate.exists() || isSymbolicLink(candidate)) {
+                                        val existingIsDir = !isSymbolicLink(candidate) && candidate.isDirectory
+                                        val action = conflictSession.resolve(
+                                            fileName = candidate.name,
+                                            targetPath = candidate.absolutePath,
+                                            targetDirDisplay = candidate.parent ?: actualDest.absolutePath,
+                                            incomingIsDirectory = false,
+                                            incomingSize = entrySize.takeIf { it >= 0L },
+                                            incomingLastModified = entryMtime.takeIf { it > 0L },
+                                            existingIsDirectory = existingIsDir,
+                                            existingSize = if (existingIsDir) null else candidate.length(),
+                                            existingLastModified = candidate.lastModified().takeIf { it > 0L },
+                                            canReplace = true
+                                        )
+                                        when (action) {
+                                            dev.narayan.rose.filejob.ConflictAction.CANCEL -> throw java.io.InterruptedIOException("Cancelled")
+                                            dev.narayan.rose.filejob.ConflictAction.SKIP -> return@resolver null
+                                            dev.narayan.rose.filejob.ConflictAction.KEEP_BOTH -> {
+                                                val parentDir = candidate.parentFile ?: actualDest
+                                                return@resolver getNonConflictingFile(parentDir, candidate.name)
+                                            }
+                                            dev.narayan.rose.filejob.ConflictAction.REPLACE -> {
+                                                if (existingIsDir) {
+                                                    candidate.deleteRecursively()
+                                                } else if (isSymbolicLink(candidate)) {
+                                                    candidate.delete()
+                                                }
+                                            }
+                                        }
+                                    }
+                                    candidate
+                                }
+                            }
+                        } else null
+
+                        extractEntry(
+                            archiveFile = sourceZip,
+                            entryName = fileItem.zipEntryPath ?: fileItem.name,
+                            dest = actualDest,
+                            passphrase = passphrase,
+                            resolveDest = entryResolver
+                        )
+                        if (actualDest.exists()) {
+                            extractedDests.add(actualDest)
+                        }
                     }
-                } catch (e: Exception) {}
+                } catch (_: java.io.InterruptedIOException) {
+                    // User cancelled via conflict dialog
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
                 withContext(Dispatchers.Main) {
                     val oldZip = clipboardSourceZip
                     clipboardFiles.clear()
@@ -2894,20 +3066,15 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
                     invalidateDirectoryCache(targetDir)
                     loadFiles(targetDir, isManualRefresh = true, showLoading = false)
                     isLoading = false
-                    rescanForMediaStore(getApplication(), *extractedDests.toTypedArray())
+                    if (extractedDests.isNotEmpty()) {
+                        rescanForMediaStore(getApplication(), *extractedDests.toTypedArray())
+                        if (targetDir == currentPath) {
+                            highlightPaths(extractedDests.map { it.absolutePath })
+                        }
+                    }
                 }
             }
         } else {
-            if (targetDir.isEmpty() || categoryFilterType != null) {
-                android.widget.Toast.makeText(getApplication(), R.string.toast_cannot_paste_here, android.widget.Toast.LENGTH_SHORT).show()
-                return
-            }
-
-            if (currentZipFile != null) {
-                android.widget.Toast.makeText(getApplication(), R.string.toast_cannot_paste_in_archive, android.widget.Toast.LENGTH_SHORT).show()
-                return
-            }
-
             // Moving into the same folder validation
             if (!copying) {
                 val allInSameFolder = itemsToPaste.all { item ->
@@ -2976,9 +3143,17 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
     // arbitrary app-writable files - a classic "zip slip" vulnerability.
     // Every resolved path is normalized and verified to stay inside `dest`'s
     // (for the folder case) canonical directory before anything is written.
-    private fun extractEntry(archiveFile: File, entryName: String, dest: File, passphrase: String? = null) {
+    private fun extractEntry(
+        archiveFile: File,
+        entryName: String,
+        dest: File,
+        passphrase: String? = null,
+        resolveDest: ((relativePath: String, defaultDest: File, isDirectory: Boolean, size: Long, lastModified: Long) -> File?)? = null
+    ) {
         try {
-            ArchiveManager.extractTo(archiveFile, entryName, dest, passphrase)
+            ArchiveManager.extractTo(archiveFile, entryName, dest, passphrase, resolveDest)
+        } catch (e: java.io.InterruptedIOException) {
+            throw e
         } catch (e: Exception) {
             e.printStackTrace()
         }
