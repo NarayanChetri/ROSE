@@ -674,11 +674,17 @@ object FileOperationRunner {
     }
 
     private fun getNonConflictingTarget(context: Context, targetDir: Path, displayName: String, sourcePath: String? = null, isCopy: Boolean = false): Path {
-        val lastDot = displayName.lastIndexOf('.')
-        val (name, ext) = if (lastDot > 0 && !displayName.startsWith(".")) {
-            displayName.substring(0, lastDot) to displayName.substring(lastDot)
+        val rawLeaf = displayName.replace('\\', '/').substringAfterLast('/').trim()
+        val safeDisplayName = if (rawLeaf.isEmpty() || rawLeaf == "." || rawLeaf == "..") {
+            "file_${System.currentTimeMillis()}"
         } else {
-            displayName to ""
+            rawLeaf
+        }
+        val lastDot = safeDisplayName.lastIndexOf('.')
+        val (name, ext) = if (lastDot > 0 && !safeDisplayName.startsWith(".")) {
+            safeDisplayName.substring(0, lastDot) to safeDisplayName.substring(lastDot)
+        } else {
+            safeDisplayName to ""
         }
 
         val targetDirStr = SafManager.normalizeSafPath(targetDir.toString())
@@ -706,7 +712,7 @@ object FileOperationRunner {
             }
         }
 
-        var target = resolveCandidate(displayName)
+        var target = resolveCandidate(safeDisplayName)
 
         // If move and target is same as source, it's a no-op
         if (!isCopy && sourcePath != null && (sourcePath == target.toString() || SafManager.isSamePath(sourcePath, target.toString()))) {
@@ -718,7 +724,7 @@ object FileOperationRunner {
             sourcePath == target.toString() || SafManager.isSamePath(sourcePath, target.toString())
         )
 
-        if (isSameAsSource || existsCandidate(target, displayName)) {
+        if (isSameAsSource || existsCandidate(target, safeDisplayName)) {
             var candidateName = "$name ($count)$ext"
             target = resolveCandidate(candidateName)
             count++

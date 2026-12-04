@@ -40,14 +40,37 @@ class FileJobService : Service() {
         const val EXTRA_TARGET_FILE = "extra_target_file"
         const val EXTRA_JOB_ID = "extra_job_id"
 
-        fun startCopy(context: Context, sources: List<String>, displayNames: List<String>, targetDir: String) {
+        fun startCopy(
+            context: Context,
+            sources: List<String>,
+            displayNames: List<String>,
+            targetDir: String,
+            clipUris: List<android.net.Uri>? = null
+        ) {
             val intent = Intent(context, FileJobService::class.java).apply {
                 action = ACTION_START_COPY
                 putStringArrayListExtra(EXTRA_SOURCES, ArrayList(sources))
                 putStringArrayListExtra(EXTRA_DISPLAY_NAMES, ArrayList(displayNames))
                 putExtra(EXTRA_TARGET_DIR, targetDir)
+                if (!clipUris.isNullOrEmpty()) {
+                    val clip = android.content.ClipData.newRawUri("shared_uris", clipUris[0])
+                    for (i in 1 until clipUris.size) {
+                        clip.addItem(android.content.ClipData.Item(clipUris[i]))
+                    }
+                    clipData = clip
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
             }
-            startService(context, intent)
+            try {
+                startService(context, intent)
+            } catch (e: SecurityException) {
+                // Some providers disallow re-granting temporary URI permissions across
+                // Intent boundaries even within the same app process; retry without
+                // ClipData since the service shares the process URI grant.
+                intent.clipData = null
+                intent.removeFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                startService(context, intent)
+            }
         }
 
         fun startMove(context: Context, sources: List<String>, displayNames: List<String>, targetDir: String) {

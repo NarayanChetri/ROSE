@@ -3299,39 +3299,45 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveSharedFiles(uris: List<Uri>, destPath: String, onComplete: (Boolean) -> Unit) {
+        if (uris.isEmpty()) {
+            onComplete(false)
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
-            isLoading = true
-            var success = true
-            var highlightFile: FileItem? = null
             try {
-                val restrictedDest = SafManager.isRestrictedPath(destPath)
-                uris.forEachIndexed { index, uri ->
-                    val fileName = getFileNameFromUri(uri) ?: "shared_file_${System.currentTimeMillis()}"
-                    val resolver = getApplication<Application>().contentResolver
-                    val file = File(destPath, fileName)
-                    resolver.openInputStream(uri)?.use { input ->
-                        val output = if (restrictedDest) {
-                            SafManager.openOutputStreamForNewFile(getApplication(), "${destPath.trimEnd('/')}/$fileName")
-                        } else {
-                            file.outputStream()
-                        }
-                        output?.use { out -> input.copyTo(out) } ?: run { success = false }
-                    } ?: run { success = false }
+                val app = getApplication<Application>()
+                val baseTime = System.currentTimeMillis()
+                val sourcePaths = ArrayList<String>(uris.size)
+                val displayNames = ArrayList<String>(uris.size)
+                val contentUris = ArrayList<Uri>(uris.size)
 
-                    if (success && index == 0) {
-                        highlightFile = FileItem(file)
+                uris.forEachIndexed { index, uri ->
+                    val rawName = getFileNameFromUri(uri)
+                    val safeName = sanitizeSharedFileName(rawName, nowMillis = baseTime + index)
+                    val sourcePath = if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+                        uri.path!!
+                    } else {
+                        if (uri.scheme == "content") contentUris.add(uri)
+                        uri.toString()
                     }
+                    sourcePaths.add(sourcePath)
+                    displayNames.add(safeName)
+                }
+
+                dev.narayan.rose.filejob.FileJobService.startCopy(
+                    context = app,
+                    sources = sourcePaths,
+                    displayNames = displayNames,
+                    targetDir = destPath,
+                    clipUris = contentUris.takeIf { it.isNotEmpty() }
+                )
+
+                withContext(Dispatchers.Main) {
+                    onComplete(true)
                 }
             } catch (e: Exception) {
-                success = false
-            } finally {
                 withContext(Dispatchers.Main) {
-                    isLoading = false
-                    if (success && highlightFile != null) {
-                        highlightedFile = highlightFile
-                    }
-                    onComplete(success)
-                    if (currentPath == destPath) loadFiles(destPath)
+                    onComplete(false)
                 }
             }
         }
@@ -3352,7 +3358,7 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
 
                 // Extract to a subfolder named after the archive
                 val fileName = getFileNameFromUri(uri) ?: "extracted"
-                val folderName = fileName.substringBeforeLast(".")
+                val folderName = sanitizeSharedFileName(fileName.substringBeforeLast("."), fallbackPrefix = "extracted")
                 val finalDestPath = if (folderName.isNotEmpty()) "${destPath.trimEnd('/')}/$folderName" else destPath
 
                 val restrictedDest = SafManager.isRestrictedPath(finalDestPath)
@@ -3431,7 +3437,7 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
             val cut = result?.lastIndexOf('/') ?: -1
             if (cut != -1) result = result?.substring(cut + 1)
         }
-        return result
+        return if (result.isNullOrBlank()) null else sanitizeSharedFileName(result)
     }
 
     // ----- Category browsing (Home screen) -----

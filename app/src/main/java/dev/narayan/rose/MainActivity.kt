@@ -1183,7 +1183,6 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra(Intent.EXTRA_STREAM)
                 } ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
-                uri?.let { sharedUris = listOf(it) }
                 uri?.let {
                     val mimeType = intent.type ?: try { contentResolver.getType(it) } catch (e: Exception) { null }
                     if (isMarkdownUri(it, mimeType)) {
@@ -1240,7 +1239,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     )
 
     private fun getUriDisplayName(uri: Uri): String? {
-        return try {
+        val raw = try {
             contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
                 if (cursor.moveToFirst()) {
                     val index = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
@@ -1250,6 +1249,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         } catch (e: Exception) {
             null
         } ?: uri.lastPathSegment
+        return if (raw.isNullOrBlank()) null else sanitizeSharedFileName(raw)
     }
 
     private fun cleanupOldViewArchives() {
