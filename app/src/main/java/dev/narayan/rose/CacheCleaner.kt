@@ -27,6 +27,7 @@ object CacheCleaner {
 
     private const val TAG = "CacheCleaner"
     private const val MAX_COIL_DISK_CACHE_BYTES = 25L * 1024L * 1024L // 25MB cap
+    const val DEFAULT_STALE_TEMP_AGE_MS = 24L * 60L * 60L * 1000L // 24 hours
 
     fun getCacheDirs(context: Context): List<File> {
         val cacheDirs = mutableListOf<File>()
@@ -73,7 +74,7 @@ object CacheCleaner {
         }
     }
 
-    fun cleanStaleShareFiles(context: Context, maxAgeMs: Long = 60_000L) {
+    fun cleanStaleShareFiles(context: Context, maxAgeMs: Long = DEFAULT_STALE_TEMP_AGE_MS) {
         runCatching {
             val cutoff = System.currentTimeMillis() - maxAgeMs
             for (dir in getCacheDirs(context)) {
@@ -106,7 +107,7 @@ object CacheCleaner {
         }
     }
 
-    fun cleanStaleTemporaryOpenFiles(context: Context, maxAgeMs: Long = 15 * 60 * 1000L) {
+    fun cleanStaleTemporaryOpenFiles(context: Context, maxAgeMs: Long = DEFAULT_STALE_TEMP_AGE_MS) {
         runCatching {
             val cutoff = System.currentTimeMillis() - maxAgeMs
             for (dir in getCacheDirs(context)) {
@@ -133,8 +134,8 @@ object CacheCleaner {
                     if (sessionDir.isDirectory) {
                         val isExcluded = excludePath != null && excludePath.startsWith(sessionDir.absolutePath)
                         val age = now - sessionDir.lastModified()
-                        // Never delete active session or sessions created within the last 15 minutes
-                        if (!isExcluded && age > 15 * 60 * 1000L) {
+                        // Never delete active session or sessions modified within the stale cutoff (24 hours)
+                        if (!isExcluded && age > DEFAULT_STALE_TEMP_AGE_MS) {
                             runCatching { sessionDir.deleteRecursively() }
                         }
                     }

@@ -104,12 +104,16 @@ fun DocumentScreen(
     initialMode: DocumentMode = DocumentMode.VIEW,
     onBack: () -> Unit,
     onOpenExternal: () -> Unit,
-    onShare: () -> Unit
+    onShare: () -> Unit,
+    onOpenLocalFile: (File) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val keyboardController = LocalSoftwareKeyboardController.current
+    val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
     val searchFocusRequester = remember { FocusRequester() }
+    val settings = remember { dev.narayan.rose.SettingsManager(context) }
+    var allowRemoteImages by remember { mutableStateOf(settings.loadRemoteMarkdownImages) }
 
     var isLoading by remember { mutableStateOf(true) }
     var loadProgressText by remember { mutableStateOf<String?>(null) }
@@ -715,6 +719,23 @@ fun DocumentScreen(
                                         leadingIcon = { Icon(Icons.Default.Code, contentDescription = null) }
                                     )
                                 }
+                                if (isMarkdownFile && currentMode == DocumentMode.VIEW) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                if (allowRemoteImages) "${stringResource(R.string.doc_load_remote_images)}: ON"
+                                                else "${stringResource(R.string.doc_load_remote_images)}: OFF"
+                                            )
+                                        },
+                                        onClick = {
+                                            val updated = !allowRemoteImages
+                                            allowRemoteImages = updated
+                                            settings.loadRemoteMarkdownImages = updated
+                                            showOverflowMenu = false
+                                        },
+                                        leadingIcon = { Icon(Icons.Default.Image, contentDescription = null) }
+                                    )
+                                }
                                 HorizontalDivider()
                                 DropdownMenuItem(
                                     text = { Text(stringResource(R.string.action_share)) },
@@ -1003,6 +1024,28 @@ fun DocumentScreen(
                                     markdown = doc.content,
                                     baseDir = baseDir,
                                     lazyListState = markdownListState,
+                                    allowRemoteImages = allowRemoteImages,
+                                    onRequestLoadRemoteImages = {
+                                        allowRemoteImages = true
+                                        settings.loadRemoteMarkdownImages = true
+                                    },
+                                    onLinkClick = { target ->
+                                        val lower = target.lowercase()
+                                        if (lower.startsWith("http://") ||
+                                            lower.startsWith("https://") ||
+                                            lower.startsWith("mailto:") ||
+                                            lower.startsWith("tel:")
+                                        ) {
+                                            try {
+                                                uriHandler.openUri(target)
+                                            } catch (_: Exception) {}
+                                        } else {
+                                            val linkedFile = File(target)
+                                            if (linkedFile.exists() && linkedFile.isFile) {
+                                                onOpenLocalFile(linkedFile)
+                                            }
+                                        }
+                                    },
                                     modifier = Modifier.fillMaxSize()
                                 )
                                 LazyColumnFastScrollbar(

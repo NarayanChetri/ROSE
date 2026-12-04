@@ -5,6 +5,7 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -19,8 +20,10 @@ import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.outlined.HideImage
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -204,6 +207,98 @@ object MarkdownSanitizer {
 }
 
 /**
+ * Decodes percent-encoded UTF-8 sequences (e.g. `%20`) without altering `+` characters.
+ */
+internal fun decodePercentEncoded(input: String): String {
+    if (!input.contains('%')) return input
+    val bytes = java.io.ByteArrayOutputStream(input.length)
+    var i = 0
+    val result = StringBuilder(input.length)
+    fun flushBytes() {
+        if (bytes.size() > 0) {
+            result.append(String(bytes.toByteArray(), Charsets.UTF_8))
+            bytes.reset()
+        }
+    }
+    while (i < input.length) {
+        val ch = input[i]
+        if (ch == '%' && i + 2 < input.length) {
+            val hex = input.substring(i + 1, i + 3)
+            val byteVal = hex.toIntOrNull(16)
+            if (byteVal != null) {
+                bytes.write(byteVal)
+                i += 3
+                continue
+            }
+        }
+        flushBytes()
+        result.append(ch)
+        i++
+    }
+    flushBytes()
+    return result.toString()
+}
+
+internal fun extractMarkdownPlainText(node: Node): String {
+    val sb = StringBuilder()
+    fun walk(n: Node) {
+        when (n) {
+            is Text -> sb.append(n.literal)
+            is Code -> sb.append(n.literal)
+            else -> {
+                var child = n.firstChild
+                while (child != null) {
+                    walk(child)
+                    child = child.next
+                }
+            }
+        }
+    }
+    walk(node)
+    return sb.toString()
+}
+
+/**
+ * Generates a GitHub-style heading anchor slug for in-document `#anchor` navigation.
+ */
+internal fun slugifyMarkdownHeading(text: String): String {
+    val lower = text.trim().lowercase()
+    val sb = StringBuilder(lower.length)
+    for (ch in lower) {
+        when {
+            ch.isLetterOrDigit() || ch == '_' || ch == '-' -> sb.append(ch)
+            ch.isWhitespace() -> sb.append('-')
+        }
+    }
+    return sb.toString()
+}
+
+/**
+ * Resolves a relative Markdown link or image path against [baseDir], stripping any
+ * `#fragment`, decoding percent-encoding, and rejecting `..` traversal outside [baseDir].
+ */
+internal fun resolveSafeRelativeMarkdownFile(baseDir: File, rawDestination: String): File? {
+    val pathPart = rawDestination.substringBefore('#').trim()
+    if (pathPart.isEmpty()) return null
+    val decoded = decodePercentEncoded(pathPart).replace('\\', '/').trimStart('/')
+    if (decoded.isEmpty()) return null
+
+    return try {
+        val baseCanonical = baseDir.canonicalFile
+        val candidate = File(baseCanonical, decoded).canonicalFile
+        val basePath = baseCanonical.path
+        val candidatePath = candidate.path
+        if (candidatePath == basePath || candidatePath.startsWith(basePath + File.separator)) {
+            candidate
+        } else {
+            null
+        }
+    } catch (_: Exception) {
+        null
+    }
+}
+
+/**
  * Top-level Composable for rendering Markdown documents with full fidelity.
  */
 @Composable
@@ -212,6 +307,8 @@ fun MarkdownDocument(
     modifier: Modifier = Modifier,
     baseDir: File? = null,
     lazyListState: LazyListState = rememberLazyListState(),
+    allowRemoteImages: Boolean = false,
+    onRequestLoadRemoteImages: (() -> Unit)? = null,
     onLinkClick: ((String) -> Unit)? = null
 ) {
     if (markdown.isBlank()) {
@@ -260,6 +357,72 @@ fun MarkdownDocument(
         list
     }
 
+    val headingAnchors = remember(blocks) {
+        val map = HashMap<String, Int>()
+        val counts = HashMap<String, Int>()
+        blocks.forEachIndexed { index, node ->
+            if (node is Heading) {
+                val baseSlug = slugifyMarkdownHeading(extractMarkdownPlainText(node))
+                if (baseSlug.isNotEmpty()) {
+                    val count = counts[baseSlug] ?: 0
+                    val slug = if (count == 0) baseSlug else "$baseSlug-$count"
+                    counts[baseSlug] = count + 1
+                    map.putIfAbsent(slug, index)
+                }
+            }
+        }
+        map
+    }
+
+    val coroutineScope = rememberCoroutineScope()
+    val uriHandler = LocalUriHandler.current
+    val externalHandler = onLinkClick
+
+    val effectiveLinkClick: (String) -> Unit = remember(baseDir, headingAnchors, externalHandler, uriHandler, lazyListState) {
+        { rawUrl ->
+            val url = rawUrl.trim()
+            val lower = url.lowercase()
+            when {
+                url.startsWith("#") -> {
+                    val slug = slugifyMarkdownHeading(decodePercentEncoded(url.removePrefix("#")))
+                    val targetIdx = headingAnchors[slug]
+                    if (targetIdx != null) {
+                        coroutineScope.launch {
+                            lazyListState.animateScrollToItem(targetIdx)
+                        }
+                    }
+                }
+                lower.startsWith("http://") ||
+                lower.startsWith("https://") ||
+                lower.startsWith("mailto:") ||
+                lower.startsWith("tel:") -> {
+                    if (externalHandler != null) {
+                        externalHandler(url)
+                    } else {
+                        try {
+                            uriHandler.openUri(url)
+                        } catch (_: Exception) {}
+                    }
+                }
+                baseDir != null -> {
+                    val localTarget = resolveSafeRelativeMarkdownFile(baseDir, url)
+                    if (localTarget != null && localTarget.exists() && localTarget.isFile) {
+                        externalHandler?.invoke(localTarget.absolutePath)
+                    }
+                }
+                else -> {
+                    if (externalHandler != null) {
+                        externalHandler(url)
+                    } else {
+                        try {
+                            uriHandler.openUri(url)
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
+        }
+    }
+
     LazyColumn(
         state = lazyListState,
         modifier = modifier
@@ -274,7 +437,9 @@ fun MarkdownDocument(
             MarkdownNodeRenderer(
                 node = blockNode,
                 baseDir = baseDir,
-                onLinkClick = onLinkClick
+                onLinkClick = effectiveLinkClick,
+                allowRemoteImages = allowRemoteImages,
+                onRequestLoadRemoteImages = onRequestLoadRemoteImages
             )
         }
     }
@@ -331,6 +496,8 @@ private fun MarkdownNodeRenderer(
     node: Node,
     baseDir: File?,
     onLinkClick: ((String) -> Unit)?,
+    allowRemoteImages: Boolean = false,
+    onRequestLoadRemoteImages: (() -> Unit)? = null,
     defaultStyle: TextStyle = MaterialTheme.typography.bodyMedium,
     defaultColor: Color = MaterialTheme.colorScheme.onSurface
 ) {
@@ -339,13 +506,13 @@ private fun MarkdownNodeRenderer(
             MarkdownHeading(node, baseDir, onLinkClick)
         }
         is MdParagraph -> {
-            MarkdownParagraph(node, baseDir, onLinkClick, defaultStyle, defaultColor)
+            MarkdownParagraph(node, baseDir, onLinkClick, defaultStyle, defaultColor, allowRemoteImages, onRequestLoadRemoteImages)
         }
         is BulletList -> {
-            MarkdownBulletList(node, baseDir, onLinkClick, depth = 0)
+            MarkdownBulletList(node, baseDir, onLinkClick, depth = 0, allowRemoteImages = allowRemoteImages, onRequestLoadRemoteImages = onRequestLoadRemoteImages)
         }
         is OrderedList -> {
-            MarkdownOrderedList(node, baseDir, onLinkClick, depth = 0)
+            MarkdownOrderedList(node, baseDir, onLinkClick, depth = 0, allowRemoteImages = allowRemoteImages, onRequestLoadRemoteImages = onRequestLoadRemoteImages)
         }
         is FencedCodeBlock -> {
             MarkdownCodeBlock(node.literal, node.info)
@@ -354,7 +521,7 @@ private fun MarkdownNodeRenderer(
             MarkdownCodeBlock(node.literal, null)
         }
         is BlockQuote -> {
-            MarkdownBlockQuote(node, baseDir, onLinkClick)
+            MarkdownBlockQuote(node, baseDir, onLinkClick, allowRemoteImages, onRequestLoadRemoteImages)
         }
         is TableBlock -> {
             MarkdownTable(node, baseDir, onLinkClick)
@@ -435,7 +602,9 @@ private fun MarkdownParagraph(
     baseDir: File?,
     onLinkClick: ((String) -> Unit)?,
     defaultStyle: TextStyle,
-    defaultColor: Color
+    defaultColor: Color,
+    allowRemoteImages: Boolean = false,
+    onRequestLoadRemoteImages: (() -> Unit)? = null
 ) {
     // Check if the paragraph contains image nodes
     var containsImages = false
@@ -453,7 +622,7 @@ private fun MarkdownParagraph(
         var currentChild = paragraph.firstChild
         while (currentChild != null) {
             if (currentChild is Image) {
-                MarkdownImage(currentChild, baseDir)
+                MarkdownImage(currentChild, baseDir, allowRemoteImages, onRequestLoadRemoteImages)
             } else {
                 val inlineStr = buildInlineAnnotatedString(currentChild, MaterialTheme.colorScheme.primary)
                 if (inlineStr.isNotBlank()) {
@@ -479,7 +648,9 @@ private fun MarkdownBulletList(
     bulletList: BulletList,
     baseDir: File?,
     onLinkClick: ((String) -> Unit)?,
-    depth: Int
+    depth: Int,
+    allowRemoteImages: Boolean = false,
+    onRequestLoadRemoteImages: (() -> Unit)? = null
 ) {
     Column(
         modifier = Modifier
@@ -490,7 +661,7 @@ private fun MarkdownBulletList(
         var item = bulletList.firstChild
         while (item != null) {
             if (item is ListItem) {
-                MarkdownListItem(item, baseDir, onLinkClick, isOrdered = false, index = 0, depth = depth)
+                MarkdownListItem(item, baseDir, onLinkClick, isOrdered = false, index = 0, depth = depth, allowRemoteImages = allowRemoteImages, onRequestLoadRemoteImages = onRequestLoadRemoteImages)
             }
             item = item.next
         }
@@ -502,7 +673,9 @@ private fun MarkdownOrderedList(
     orderedList: OrderedList,
     baseDir: File?,
     onLinkClick: ((String) -> Unit)?,
-    depth: Int
+    depth: Int,
+    allowRemoteImages: Boolean = false,
+    onRequestLoadRemoteImages: (() -> Unit)? = null
 ) {
     Column(
         modifier = Modifier
@@ -514,7 +687,7 @@ private fun MarkdownOrderedList(
         var index = orderedList.startNumber
         while (item != null) {
             if (item is ListItem) {
-                MarkdownListItem(item, baseDir, onLinkClick, isOrdered = true, index = index, depth = depth)
+                MarkdownListItem(item, baseDir, onLinkClick, isOrdered = true, index = index, depth = depth, allowRemoteImages = allowRemoteImages, onRequestLoadRemoteImages = onRequestLoadRemoteImages)
                 index++
             }
             item = item.next
@@ -529,7 +702,9 @@ private fun MarkdownListItem(
     onLinkClick: ((String) -> Unit)?,
     isOrdered: Boolean,
     index: Int,
-    depth: Int
+    depth: Int,
+    allowRemoteImages: Boolean = false,
+    onRequestLoadRemoteImages: (() -> Unit)? = null
 ) {
     // Check if task list item [ ] or [x]
     var isTaskChecked: Boolean? = null
@@ -588,9 +763,9 @@ private fun MarkdownListItem(
             var child = listItem.firstChild
             while (child != null) {
                 when (child) {
-                    is BulletList -> MarkdownBulletList(child, baseDir, onLinkClick, depth + 1)
-                    is OrderedList -> MarkdownOrderedList(child, baseDir, onLinkClick, depth + 1)
-                    else -> MarkdownNodeRenderer(child, baseDir, onLinkClick)
+                    is BulletList -> MarkdownBulletList(child, baseDir, onLinkClick, depth + 1, allowRemoteImages, onRequestLoadRemoteImages)
+                    is OrderedList -> MarkdownOrderedList(child, baseDir, onLinkClick, depth + 1, allowRemoteImages, onRequestLoadRemoteImages)
+                    else -> MarkdownNodeRenderer(child, baseDir, onLinkClick, allowRemoteImages, onRequestLoadRemoteImages)
                 }
                 child = child.next
             }
@@ -666,7 +841,9 @@ private fun MarkdownCodeBlock(code: String, language: String?) {
 private fun MarkdownBlockQuote(
     blockQuote: BlockQuote,
     baseDir: File?,
-    onLinkClick: ((String) -> Unit)?
+    onLinkClick: ((String) -> Unit)?,
+    allowRemoteImages: Boolean = false,
+    onRequestLoadRemoteImages: (() -> Unit)? = null
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.5f),
@@ -694,6 +871,8 @@ private fun MarkdownBlockQuote(
                         node = child,
                         baseDir = baseDir,
                         onLinkClick = onLinkClick,
+                        allowRemoteImages = allowRemoteImages,
+                        onRequestLoadRemoteImages = onRequestLoadRemoteImages,
                         defaultStyle = MaterialTheme.typography.bodyMedium.copy(fontStyle = FontStyle.Italic),
                         defaultColor = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -828,19 +1007,71 @@ private fun MarkdownTable(
 }
 
 @Composable
-private fun MarkdownImage(image: Image, baseDir: File?) {
+private fun MarkdownImage(
+    image: Image,
+    baseDir: File?,
+    allowRemoteImages: Boolean = false,
+    onRequestLoadRemoteImages: (() -> Unit)? = null
+) {
     val destination = image.destination
     val context = LocalContext.current
+    val isRemote = destination.startsWith("http://", ignoreCase = true) ||
+        destination.startsWith("https://", ignoreCase = true)
+    var localOverride by remember(destination) { mutableStateOf(false) }
+
+    if (isRemote && !allowRemoteImages && !localOverride) {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 6.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .clickable {
+                    if (onRequestLoadRemoteImages != null) {
+                        onRequestLoadRemoteImages()
+                    } else {
+                        localOverride = true
+                    }
+                }
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Outlined.HideImage,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.doc_remote_image_blocked),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = stringResource(R.string.doc_tap_to_load_remote_images),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+        }
+        return
+    }
 
     val model = remember(destination, baseDir) {
         when {
-            destination.startsWith("http://") || destination.startsWith("https://") -> destination
+            isRemote -> destination
             destination.startsWith("content://") || destination.startsWith("file://") -> android.net.Uri.parse(destination)
             baseDir != null -> {
-                val localFile = File(baseDir, destination)
-                if (localFile.exists()) localFile else destination
+                val localFile = resolveSafeRelativeMarkdownFile(baseDir, destination)
+                if (localFile != null && localFile.exists()) localFile else null
             }
-            else -> destination
+            else -> null
         }
     }
 
@@ -910,6 +1141,7 @@ private fun MarkdownClickableText(
 ) {
     val uriHandler = LocalUriHandler.current
     val mergedStyle = style.copy(color = color)
+    val linkHandler = onLinkClick
 
     ClickableText(
         text = annotatedString,
@@ -918,20 +1150,17 @@ private fun MarkdownClickableText(
             annotatedString.getStringAnnotations(tag = "URL", start = offset, end = offset)
                 .firstOrNull()?.let { annotation ->
                     val url = annotation.item
-                    if (onLinkClick != null) {
-                        onLinkClick(url)
-                    } else {
-                        // Check if it's a relative link to another local file
-                        if (!url.startsWith("http://") && !url.startsWith("https://") && baseDir != null) {
-                            val localTarget = File(baseDir, url)
-                            if (localTarget.exists()) {
-                                onLinkClick?.invoke(localTarget.absolutePath)
-                                return@let
-                            }
-                        }
+                    if (linkHandler != null) {
+                        linkHandler(url)
+                    } else if (
+                        url.startsWith("http://", ignoreCase = true) ||
+                        url.startsWith("https://", ignoreCase = true) ||
+                        url.startsWith("mailto:", ignoreCase = true) ||
+                        url.startsWith("tel:", ignoreCase = true)
+                    ) {
                         try {
                             uriHandler.openUri(url)
-                        } catch (e: Exception) {
+                        } catch (_: Exception) {
                             // Ignored or unsupported scheme
                         }
                     }

@@ -193,7 +193,10 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
         Shizuku.addBinderReceivedListener(shizukuBinderListener)
         checkPermissions()
-        handleIntent(intent)
+        if (savedInstanceState == null) {
+            handleIntent(intent)
+            setIntent(Intent())
+        }
 
         setContent {
             RoseTheme(
@@ -424,7 +427,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                     if (storageGranted) {
                         var screen by remember {
                             mutableStateOf<AppScreen>(
-                                if (intent?.getBooleanExtra(FtpServerNotification.EXTRA_OPEN_FTP, false) == true) {
+                                if (pendingFtpNavigation) {
                                     AppScreen.FtpServer
                                 } else if (viewModel.startPage == StartPage.ALL_FILES) {
                                     AppScreen.Files(startPath = Environment.getExternalStorageDirectory().absolutePath, fromHome = true)
@@ -925,6 +928,19 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                                                     }
                                                     is DocumentSource.VirtualZipSource -> {}
                                                 }
+                                            },
+                                            onOpenLocalFile = { targetFile ->
+                                                val ext = targetFile.extension.lowercase()
+                                                if (ext in markdownExtensions || ext in textExtensions) {
+                                                    screen = AppScreen.Document(
+                                                        source = DocumentSource.FileSource(targetFile),
+                                                        isMarkdown = ext in markdownExtensions,
+                                                        initialMode = DocumentMode.VIEW,
+                                                        previousScreen = currentScreen
+                                                    )
+                                                } else {
+                                                    openFile(FileItem(targetFile))
+                                                }
                                             }
                                         )
                                     }
@@ -1143,8 +1159,8 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        setIntent(intent)
         handleIntent(intent)
+        setIntent(Intent())
     }
 
     private fun handleIntent(intent: Intent?) {
@@ -1452,8 +1468,8 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         if (fileItems.isEmpty()) return
 
         lifecycleScope.launch(Dispatchers.IO) {
-            // Clean up stale temporary share files older than 15 minutes before starting new share
-            CacheCleaner.cleanStaleShareFiles(this@MainActivity, maxAgeMs = 15 * 60 * 1000L)
+            // Clean up stale temporary share files older than 24 hours before starting new share
+            CacheCleaner.cleanStaleShareFiles(this@MainActivity)
             val newlyCreatedTempFiles = mutableListOf<File>()
             val uris = ArrayList<Uri>()
             var folderFound = false
@@ -1630,11 +1646,8 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                     return null
                 }
 
-                // Clean up previous temp_open_ files to prevent cache accumulation
-                cacheDir.listFiles()?.filter { it.name.startsWith("temp_open_") }?.forEach {
-                    runCatching { it.deleteRecursively() }
-                }
-                val cacheFile = File(cacheDir, "temp_open_${fileItem.name}")
+                val safeEntryName = sanitizeSharedFileName(fileItem.name, fallbackPrefix = "entry")
+                val cacheFile = File(cacheDir, "temp_open_${System.currentTimeMillis()}_$safeEntryName")
                 tempOpenedFiles.add(cacheFile)
                 try {
                     cacheFile.outputStream().use { output ->
@@ -1940,10 +1953,6 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             }
         }
         cleanupOldViewArchives()
-        lifecycleScope.launch(Dispatchers.IO) {
-            CacheCleaner.cleanStaleShareFiles(this@MainActivity, maxAgeMs = 15 * 60 * 1000L)
-            CacheCleaner.cleanStaleTemporaryOpenFiles(this@MainActivity, maxAgeMs = 15 * 60 * 1000L)
-        }
     }
 
     override fun onStop() {
@@ -1954,11 +1963,6 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-            CacheCleaner.cleanStaleTemporaryOpenFiles(this@MainActivity, maxAgeMs = 15 * 60 * 1000L)
-            CacheCleaner.cleanStaleShareFiles(this@MainActivity, maxAgeMs = 15 * 60 * 1000L)
-            CacheCleaner.cleanViewArchives(this@MainActivity)
-        }
         Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
         Shizuku.removeBinderReceivedListener(shizukuBinderListener)
         if (isFinishing) {

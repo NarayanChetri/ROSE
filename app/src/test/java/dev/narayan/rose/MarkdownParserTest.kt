@@ -226,5 +226,31 @@ class MarkdownParserTest {
         val sanitized = dev.narayan.rose.document.MarkdownSanitizer.sanitize(input)
         assertEquals(input, sanitized)
     }
+
+    @Test
+    fun testRelativeMarkdownLinkResolutionAndTraversalGuard() {
+        val baseDir = java.nio.file.Files.createTempDirectory("md_base").toFile()
+        try {
+            val subDir = java.io.File(baseDir, "docs").apply { mkdirs() }
+            val target = java.io.File(subDir, "hello world+1.md").apply { writeText("# Hi") }
+
+            val resolved = dev.narayan.rose.document.resolveSafeRelativeMarkdownFile(
+                baseDir,
+                "docs/hello%20world+1.md#section-1"
+            )
+            assertNotNull(resolved)
+            assertEquals(target.canonicalPath, resolved?.canonicalPath)
+
+            val escaped = dev.narayan.rose.document.resolveSafeRelativeMarkdownFile(
+                baseDir,
+                "../../secret.txt"
+            )
+            assertNull(escaped)
+
+            assertEquals("section-1-title", dev.narayan.rose.document.slugifyMarkdownHeading("Section 1: Title!"))
+        } finally {
+            baseDir.deleteRecursively()
+        }
+    }
 }
 

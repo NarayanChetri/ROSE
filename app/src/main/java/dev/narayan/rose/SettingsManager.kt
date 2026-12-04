@@ -309,6 +309,10 @@ class SettingsManager(context: Context) {
         get() = prefs.getBoolean(KEY_FTP_SERVER_WRITABLE, false)
         set(value) = prefs.edit { putBoolean(KEY_FTP_SERVER_WRITABLE, value) }
 
+    var loadRemoteMarkdownImages: Boolean
+        get() = prefs.getBoolean(KEY_LOAD_REMOTE_MARKDOWN_IMAGES, false)
+        set(value) = prefs.edit { putBoolean(KEY_LOAD_REMOTE_MARKDOWN_IMAGES, value) }
+
     companion object {
         private const val PREFS_NAME = "rose_prefs"
         private const val KEY_ADDED_STORAGE_URIS = "added_storage_uris"
@@ -355,6 +359,7 @@ class SettingsManager(context: Context) {
         private const val KEY_FTP_SERVER_PORT = "ftp_server_port"
         private const val KEY_FTP_SERVER_HOME_DIRECTORY = "ftp_server_home_directory"
         private const val KEY_FTP_SERVER_WRITABLE = "ftp_server_writable"
+        private const val KEY_LOAD_REMOTE_MARKDOWN_IMAGES = "load_remote_markdown_images"
         private const val QUICK_ACCESS_DELIMITER = "|::|"
 
         fun defaultFtpHomeDirectory(): String {
