@@ -772,6 +772,7 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
             val children = current.listFiles() ?: continue
             for (child in children) {
                 filesCount++
+                if (isSymbolicLink(child)) continue
                 if (child.isFile) {
                     totalSize += child.length()
                 } else if (child.isDirectory && filesCount < maxFilesToScan) {
@@ -1469,8 +1470,8 @@ class RoseViewModel(application: Application) : AndroidViewModel(application) {
                         files = files.toList()
                     }
                 } else {
-                    // Download failed or was cancelled
-                    if (targetFile.exists()) targetFile.delete()
+                    // Download failed or was cancelled (FileJob downloads to a .part file so any
+                    // pre-existing file at targetFile is already preserved untouched).
                     val normalizedSource = SafManager.normalizeSafPath(sourcePath)
                     val updated = offlineFiles.filterNot {
                         it == sourcePath || it == normalizedSource || SafManager.normalizeSafPath(it) == normalizedSource

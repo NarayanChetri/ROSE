@@ -43,7 +43,7 @@ object RecycleBinManager {
             val clean = ShizukuManager.normalize(file.absolutePath)
             ShizukuManager.runCommandSync("rm -rf ${shellEscape(clean)}") == 0
         } else {
-            if (file.isDirectory) file.deleteRecursively() else file.delete()
+            deleteRecursivelySafe(file)
         }
     }
 
@@ -267,7 +267,8 @@ object RecycleBinManager {
         val destination = File(recycleBinDir, fileName)
 
         return try {
-            val size = if (isDir) 0L else {
+            val isLink = !isRestricted && isSymbolicLink(file)
+            val size = if (isDir || isLink) 0L else {
                 if (isRestricted) {
                     SafManager.getReliableSize(context, path).coerceAtLeast(0L)
                 } else {
@@ -280,9 +281,20 @@ object RecycleBinManager {
                 originalPath = file.absolutePath,
                 deletionTime = System.currentTimeMillis(),
                 size = size,
-                isDirectory = isDir,
+                isDirectory = isDir && !isLink,
                 binPath = recycleBinDir.absolutePath
             )
+
+            // Write metadata before moving the file so a metadata persistence failure
+            // never leaves the file silently orphaned inside the bin.
+            val metadataSaved = synchronized(lock) {
+                val metadata = loadMetadata(context, recycleBinDir)
+                metadata[fileName] = item
+                saveMetadata(context, recycleBinDir, metadata)
+            }
+            if (!metadataSaved) {
+                return false
+            }
 
             // Priority 1: Shizuku move (Super fast, bypasses most restrictions)
             val moved = if (ShizukuManager.isAvailable() && ShizukuManager.hasPermission()) {
@@ -294,44 +306,52 @@ object RecycleBinManager {
             }
 
             if (moved || file.renameTo(destination)) {
-                var success = false
+                true
+            } else if (isLink) {
+                // Symlink rename failed (e.g. cross-volume); roll back metadata and fail safely
                 synchronized(lock) {
                     val metadata = loadMetadata(context, recycleBinDir)
-                    metadata[fileName] = item
-                    success = saveMetadata(context, recycleBinDir, metadata)
+                    metadata.remove(fileName)
+                    saveMetadata(context, recycleBinDir, metadata)
                 }
-                success
+                false
             } else {
-                // Fallback for cross-volume move if renameTo fails
+                // Fallback for cross-volume move: copy to a staging .tmp name first,
+                // then rename to destination before deleting source.
                 var totalSize = 0L
                 fun fastScan(f: File) {
+                    if (isSymbolicLink(f)) return
                     if (f.isFile) totalSize += f.length()
-                    else f.listFiles()?.forEach { fastScan(it) }
+                    else if (f.isDirectory) f.listFiles()?.forEach { fastScan(it) }
                 }
                 fastScan(file)
 
+                val stagingDest = File(recycleBinDir, "$fileName.tmp")
+                if (stagingDest.exists()) deleteRecursivelySafe(stagingDest)
+
                 var bytesCopied = 0L
-                var success = if (file.isDirectory) {
-                    copyRecursivelyWithProgress(file, destination) { copied ->
-                        bytesCopied += copied
+                val copied = if (file.isDirectory) {
+                    copyRecursivelyWithProgress(file, stagingDest) { copiedBytes ->
+                        bytesCopied += copiedBytes
                         onProgress?.invoke(bytesCopied, totalSize)
-                    } && deleteInternal(file)
-                } else {
-                    try {
-                        val result = copyWithProgress(file, destination, onProgress)
-                        if (result) deleteInternal(file) else false
-                    } catch (e: Exception) {
-                        false
                     }
+                } else {
+                    copyWithProgress(file, stagingDest, onProgress)
                 }
 
-                if (success) {
+                val committed = copied && stagingDest.renameTo(destination)
+                val success = if (committed) {
+                    deleteInternal(file)
+                } else {
+                    deleteRecursivelySafe(stagingDest)
+                    false
+                }
+
+                if (!success) {
                     synchronized(lock) {
                         val metadata = loadMetadata(context, recycleBinDir)
-                        metadata[fileName] = item
-                        if (!saveMetadata(context, recycleBinDir, metadata)) {
-                            success = false
-                        }
+                        metadata.remove(fileName)
+                        saveMetadata(context, recycleBinDir, metadata)
                     }
                 }
                 success
@@ -373,9 +393,47 @@ object RecycleBinManager {
         }
         val allItems = mutableListOf<RecycledItem>()
         getRecycleBinDirs(context).forEach { binDir ->
-            allItems.addAll(loadMetadata(context, binDir).values)
+            synchronized(lock) {
+                val metadata = loadMetadata(context, binDir)
+                adoptOrphanedBinFiles(context, binDir, metadata)
+                allItems.addAll(metadata.values)
+            }
         }
         return allItems.sortedByDescending { it.deletionTime }
+    }
+
+    private fun adoptOrphanedBinFiles(
+        context: Context,
+        binDir: File,
+        metadata: MutableMap<String, RecycledItem>
+    ) {
+        val entries = try { binDir.listFiles() } catch (_: Exception) { null } ?: return
+        var modified = false
+        val baseDir = binDir.parentFile ?: Environment.getExternalStorageDirectory()
+        for (entry in entries) {
+            val name = entry.name
+            if (name == METADATA_FILE ||
+                name.startsWith("${METADATA_FILE}.tmp") ||
+                name.endsWith(".tmp") ||
+                metadata.containsKey(name)
+            ) {
+                continue
+            }
+            val isDir = !isSymbolicLink(entry) && entry.isDirectory
+            metadata[name] = RecycledItem(
+                id = name,
+                originalName = name,
+                originalPath = File(baseDir, name).absolutePath,
+                deletionTime = entry.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis(),
+                size = if (isDir) 0L else entry.length(),
+                isDirectory = isDir,
+                binPath = binDir.absolutePath
+            )
+            modified = true
+        }
+        if (modified) {
+            saveMetadata(context, binDir, metadata)
+        }
     }
 
     private fun getNonConflictingTarget(file: File): File {
@@ -434,24 +492,35 @@ object RecycleBinManager {
                 }
                 success
             } else {
-                // Fallback for cross-volume move
+                // Fallback for cross-volume move: stage in a .tmp name and rename on success
                 var totalSize = 0L
 
                 fun fastScan(f: File) {
+                    if (isSymbolicLink(f)) return
                     if (f.isFile) totalSize += f.length()
-                    else f.listFiles()?.forEach { fastScan(it) }
+                    else if (f.isDirectory) f.listFiles()?.forEach { fastScan(it) }
                 }
                 fastScan(recycledFile)
 
+                val parentDir = targetFile.parentFile ?: binDir
+                val stagingTarget = File(parentDir, ".${targetFile.name}.${UUID.randomUUID()}.tmp")
+                if (stagingTarget.exists()) deleteRecursivelySafe(stagingTarget)
+
                 var bytesCopied = 0L
-                var success = if (recycledFile.isDirectory) {
-                    copyRecursivelyWithProgress(recycledFile, targetFile) { copied ->
-                        bytesCopied += copied
+                val copied = if (!isSymbolicLink(recycledFile) && recycledFile.isDirectory) {
+                    copyRecursivelyWithProgress(recycledFile, stagingTarget) { copiedBytes ->
+                        bytesCopied += copiedBytes
                         onProgress?.invoke(bytesCopied, totalSize)
-                    } && deleteInternal(recycledFile)
+                    }
                 } else {
-                    val result = copyWithProgress(recycledFile, targetFile, onProgress)
-                    if (result) deleteInternal(recycledFile) else false
+                    copyWithProgress(recycledFile, stagingTarget, onProgress)
+                }
+
+                var success = if (copied && stagingTarget.renameTo(targetFile)) {
+                    deleteInternal(recycledFile)
+                } else {
+                    deleteRecursivelySafe(stagingTarget)
+                    false
                 }
 
                 if (success) {
@@ -471,9 +540,13 @@ object RecycleBinManager {
     }
 
     private fun copyRecursivelyWithProgress(source: File, target: File, onProgress: (Long) -> Unit): Boolean {
+        if (isSymbolicLink(source)) {
+            return false
+        }
         if (source.isDirectory) {
             if (!target.exists() && !target.mkdirs()) return false
             source.listFiles()?.forEach { child ->
+                if (isSymbolicLink(child)) return@forEach
                 if (!copyRecursivelyWithProgress(child, File(target, child.name), onProgress)) return false
             }
             return true

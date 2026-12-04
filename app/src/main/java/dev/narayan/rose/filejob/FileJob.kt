@@ -75,6 +75,10 @@ object FileOperationRunner {
                 when (val type = job.type) {
                     is FileJobType.Copy -> {
                         val directBytes = calculateDirectFilesTotalSize(appContext, type.sources)
+                        val availBytes = dev.narayan.rose.getAvailableStorageBytes(type.targetDir.toString())
+                        if (directBytes != null && availBytes != null && directBytes > availBytes) {
+                            throw java.io.IOException(appContext.getString(dev.narayan.rose.R.string.dialog_reason_storage_full))
+                        }
                         if (directBytes != null) {
                             job.totalBytes = directBytes
                             job.totalItems = type.sources.size
@@ -85,7 +89,7 @@ object FileOperationRunner {
                             job.totalItems = type.sources.size
                             job.processedBytes = 0L
                             job.isIndeterminate = true
-                            startAsyncBatchStatsCalculation(appContext, type.sources, job)
+                            startAsyncBatchStatsCalculation(appContext, type.sources, job, type.targetDir.toString())
                         }
 
                         type.sources.forEach { source ->
@@ -115,7 +119,13 @@ object FileOperationRunner {
                         }
                     }
                     is FileJobType.Move -> {
+                        val targetDirStr = type.targetDir.toString()
+                        val hasCrossVolume = type.sources.any { !dev.narayan.rose.isSameFilesystemDevice(it.path, targetDirStr) }
                         val directBytes = calculateDirectFilesTotalSize(appContext, type.sources)
+                        val availBytes = if (hasCrossVolume) dev.narayan.rose.getAvailableStorageBytes(targetDirStr) else null
+                        if (hasCrossVolume && directBytes != null && availBytes != null && directBytes > availBytes) {
+                            throw java.io.IOException(appContext.getString(dev.narayan.rose.R.string.dialog_reason_storage_full))
+                        }
                         if (directBytes != null) {
                             job.totalBytes = directBytes
                             job.totalItems = type.sources.size
@@ -126,7 +136,7 @@ object FileOperationRunner {
                             job.totalItems = type.sources.size
                             job.processedBytes = 0L
                             job.isIndeterminate = true
-                            startAsyncBatchStatsCalculation(appContext, type.sources, job)
+                            startAsyncBatchStatsCalculation(appContext, type.sources, job, if (hasCrossVolume) targetDirStr else null)
                         }
 
                         type.sources.forEach { source ->
@@ -285,9 +295,12 @@ object FileOperationRunner {
                             var scannedItems = 0
                             fun fastScan(file: java.io.File) {
                                 scannedItems++
+                                if (dev.narayan.rose.isSymbolicLink(file)) {
+                                    return
+                                }
                                 if (file.isFile) {
                                     totalBytes += file.length()
-                                } else {
+                                } else if (file.isDirectory) {
                                     file.listFiles()?.forEach { fastScan(it) }
                                 }
                             }
@@ -322,31 +335,47 @@ object FileOperationRunner {
                         // no longer sets job.totalBytes itself, so this is what gives Download
                         // its size and turns on the spinner if the size can't be known upfront.
                         val stats = calculateBatchStats(appContext, listOf(type.source.path))
-                        job.totalBytes = stats?.first ?: 0L
+                        val expectedBytes = stats?.first ?: 0L
+                        val availBytes = dev.narayan.rose.getAvailableStorageBytes(type.targetFile.toString())
+                        if (expectedBytes > 0L && availBytes != null && expectedBytes > availBytes) {
+                            throw java.io.IOException(appContext.getString(dev.narayan.rose.R.string.dialog_reason_storage_full))
+                        }
+                        job.totalBytes = expectedBytes
                         job.processedBytes = 0L
-                        job.isIndeterminate = (stats?.first ?: 0L) <= 0L
+                        job.isIndeterminate = expectedBytes <= 0L
                         job.currentFileName = type.source.displayName
                         onProgress(job)
                         JobManager.updateJob(job)
-                        val success = copyRecursive(
-                            context = appContext,
-                            sourcePath = type.source.path,
-                            target = type.targetFile,
-                            job = job,
-                            knownIsDir = false,
-                            knownSize = if ((stats?.first ?: 0L) > 0L) stats?.first else null
-                        ) {
-                            onProgress(it)
-                            JobManager.updateJob(it)
+
+                        val partFile = type.targetFile.resolveSibling("${type.targetFile.fileName}.part.${job.id.take(8)}")
+                        val success = try {
+                            copyRecursive(
+                                context = appContext,
+                                sourcePath = type.source.path,
+                                target = partFile,
+                                job = job,
+                                knownIsDir = false,
+                                knownSize = if (expectedBytes > 0L) expectedBytes else null
+                            ) {
+                                onProgress(it)
+                                JobManager.updateJob(it)
+                            }
+                        } catch (e: Exception) {
+                            try { Files.deleteIfExists(partFile) } catch (_: Exception) {}
+                            throw e
                         }
                         val isCancelled = JobManager.isCancelled(job.id)
                         if (!success || isCancelled) {
-                            try {
-                                val targetF = java.io.File(type.targetFile.toString())
-                                if (targetF.exists()) targetF.delete()
-                            } catch (e: Exception) { /* best-effort cleanup */ }
+                            try { Files.deleteIfExists(partFile) } catch (_: Exception) {}
                             if (isCancelled) throw java.io.InterruptedIOException("Cancelled")
                             throw Exception("Failed to download file.")
+                        }
+                        try {
+                            type.targetFile.parent?.let { if (!Files.exists(it)) Files.createDirectories(it) }
+                            Files.move(partFile, type.targetFile, StandardCopyOption.REPLACE_EXISTING)
+                        } catch (e: Exception) {
+                            try { Files.deleteIfExists(partFile) } catch (_: Exception) {}
+                            throw e
                         }
                         job.completedPaths.add(type.source.path)
                         touchedPaths.add(type.targetFile.toString())
@@ -360,7 +389,7 @@ object FileOperationRunner {
                             JobManager.updateJob(job)
 
                             val file = java.io.File(source.path)
-                            dev.narayan.rose.RecycleBinManager.recycle(appContext, file) { processed, total ->
+                            val recycled = dev.narayan.rose.RecycleBinManager.recycle(appContext, file) { processed, total ->
                                 if (total > 0) {
                                     val itemWeight = 1f / job.totalItems
                                     val itemProgress = processed.toFloat() / total
@@ -369,9 +398,21 @@ object FileOperationRunner {
                                     JobManager.updateJob(job)
                                 }
                             }
-                            job.completedPaths.add(source.path)
-                            touchedPaths.add(source.path)
-                            job.processedItems++
+                            if (recycled) {
+                                job.completedPaths.add(source.path)
+                                touchedPaths.add(source.path)
+                                job.processedItems++
+                            } else {
+                                recordFailure(
+                                    appContext,
+                                    job,
+                                    source.path,
+                                    source.displayName,
+                                    detectFailureReason(appContext, source.displayName, "Failed to move to recycle bin", null),
+                                    0L,
+                                    onProgress
+                                )
+                            }
                         }
                     }
                     is FileJobType.Restore -> {
@@ -522,8 +563,11 @@ object FileOperationRunner {
             val isRestricted = SafManager.isRestrictedPath(path)
             if (!isRestricted) {
                 val f = java.io.File(path)
-                if (f.isDirectory) return null
-                if (f.isFile) {
+                if (dev.narayan.rose.isSymbolicLink(f)) {
+                    sum += 0L
+                } else if (f.isDirectory) {
+                    return null
+                } else if (f.isFile) {
                     sum += f.length()
                 } else {
                     return null
@@ -548,23 +592,29 @@ object FileOperationRunner {
     private fun startAsyncBatchStatsCalculation(
         context: Context,
         sources: List<SourcePath>,
-        job: FileJob
+        job: FileJob,
+        targetDirForSpaceCheck: String? = null
     ) {
         Thread {
             try {
                 var totalBytes = 0L
                 var totalCount = 0
+                val availBytes = targetDirForSpaceCheck?.let { dev.narayan.rose.getAvailableStorageBytes(it) }
                 for (source in sources) {
                     if (JobManager.isCancelled(job.id) || JobManager.isCompleted(job.id)) return@Thread
                     val path = source.path
                     val isRestricted = SafManager.isRestrictedPath(path) || SafManager.isSafUri(path)
                     if (!isRestricted) {
                         val f = java.io.File(path)
-                        if (f.isDirectory) {
+                        if (dev.narayan.rose.isSymbolicLink(f)) {
+                            totalCount++
+                        } else if (f.isDirectory) {
                             fun fastDirScan(dir: java.io.File) {
                                 if (JobManager.isCancelled(job.id) || JobManager.isCompleted(job.id)) return
                                 dir.listFiles()?.forEach { child ->
-                                    if (child.isDirectory) {
+                                    if (dev.narayan.rose.isSymbolicLink(child)) {
+                                        totalCount++
+                                    } else if (child.isDirectory) {
                                         fastDirScan(child)
                                     } else {
                                         totalCount++
@@ -611,6 +661,19 @@ object FileOperationRunner {
                         }
                     }
                 }
+                if (availBytes != null && totalBytes > availBytes && !JobManager.isCancelled(job.id) && !JobManager.isCompleted(job.id)) {
+                    synchronized(job.failedItems) {
+                        job.failedItems.add(
+                            FileOperationError(
+                                path = targetDirForSpaceCheck,
+                                fileName = job.currentFileName.ifBlank { "Storage" },
+                                reason = context.getString(dev.narayan.rose.R.string.dialog_reason_storage_full)
+                            )
+                        )
+                    }
+                    JobManager.cancelJob(job.id)
+                    return@Thread
+                }
                 if (!JobManager.isCancelled(job.id) && !JobManager.isCompleted(job.id) && totalBytes > 0) {
                     job.totalBytes = totalBytes
                     if (totalCount > 0) job.totalItems = totalCount
@@ -640,9 +703,12 @@ object FileOperationRunner {
             }
         } else {
             try {
-                Files.isDirectory(Paths.get(path))
+                val p = Paths.get(path)
+                if (dev.narayan.rose.isSymbolicLink(p)) return false
+                Files.isDirectory(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)
             } catch (e: Exception) {
-                java.io.File(path).isDirectory
+                val f = java.io.File(path)
+                !dev.narayan.rose.isSymbolicLink(f) && f.isDirectory
             }
         }
     }
@@ -761,13 +827,16 @@ object FileOperationRunner {
         val restricted = SafManager.isRestrictedPath(path) || SafManager.isSafUri(path)
         if (!restricted) {
             val f = java.io.File(path)
+            if (dev.narayan.rose.isSymbolicLink(f)) return emptyList()
             val list = f.listFiles() ?: return emptyList()
             return list.map {
+                val isLink = dev.narayan.rose.isSymbolicLink(it)
+                val isDir = !isLink && it.isDirectory
                 ChildItem(
                     path = it.path,
                     name = it.name,
-                    isDirectory = it.isDirectory,
-                    size = if (it.isDirectory) 0L else it.length()
+                    isDirectory = isDir,
+                    size = if (isDir || isLink) 0L else it.length()
                 )
             }
         }
@@ -906,7 +975,9 @@ object FileOperationRunner {
                 }
             } else {
                 val file = java.io.File(path)
-                if (file.isDirectory) {
+                if (dev.narayan.rose.isSymbolicLink(file)) {
+                    true
+                } else if (file.isDirectory) {
                     file.listFiles()?.all { scan(it.path) } ?: true
                 } else {
                     totalBytes += file.length()
@@ -1101,6 +1172,32 @@ object FileOperationRunner {
         val sourceRestricted = SafManager.isRestrictedPath(sourcePath)
         val targetRestricted = SafManager.isRestrictedPath(targetPath)
 
+        // Never follow symlinks when copying: recreate the link if supported, or skip/fail safely.
+        if (!sourceRestricted && !SafManager.isSafUri(sourcePath) && dev.narayan.rose.isSymbolicLink(java.io.File(sourcePath))) {
+            return try {
+                if (targetRestricted || SafManager.isSafUri(targetPath)) {
+                    throw UnsupportedOperationException("Symbolic links cannot be copied to restricted/SAF storage")
+                }
+                target.parent?.let { if (!Files.exists(it)) Files.createDirectories(it) }
+                val linkTarget = Files.readSymbolicLink(Paths.get(sourcePath))
+                Files.createSymbolicLink(target, linkTarget)
+                job?.let { it.processedItems++ }
+                true
+            } catch (e: Exception) {
+                val targetName = target.fileName?.toString() ?: sourcePath.substringAfterLast('/')
+                recordFailure(
+                    context,
+                    job,
+                    sourcePath,
+                    targetName,
+                    "Symbolic link cannot be copied to this storage",
+                    0L,
+                    onProgress
+                )
+                false
+            }
+        }
+
         // Resolve fileSize upfront for all files before branching
         val fileSize = if (sourceIsDir) 0L else {
             knownSize ?: if (sourceRestricted || SafManager.isSafUri(sourcePath)) {
@@ -1114,6 +1211,24 @@ object FileOperationRunner {
             }
         }
 
+        val targetFileName = target.fileName?.toString() ?: ""
+
+        if (!sourceIsDir && fileSize > 0L) {
+            val avail = dev.narayan.rose.getAvailableStorageBytes(targetPath)
+            if (avail != null && fileSize > avail) {
+                recordFailure(
+                    context,
+                    job,
+                    sourcePath,
+                    targetFileName,
+                    context.getString(dev.narayan.rose.R.string.dialog_reason_storage_full),
+                    fileSize,
+                    onProgress
+                )
+                return false
+            }
+        }
+
         // If job totalBytes was unknown (e.g. single file where pre-scan was skipped
         // or async calculation is still running), immediately set totalBytes and switch to determinate mode.
         if (job != null && job.totalBytes == 0L && fileSize > 0L) {
@@ -1121,8 +1236,6 @@ object FileOperationRunner {
             job.isIndeterminate = false
             JobManager.updateJob(job)
         }
-
-        val targetFileName = target.fileName?.toString() ?: ""
 
         // Check for characters that cannot be written to shared storage (/storage/emulated/0)
         if (!sourceIsDir && hasInvalidFatChars(targetFileName)) {
@@ -1783,8 +1896,9 @@ object FileOperationRunner {
             }
         }
 
+        val isSymlink = !SafManager.isSafUri(pathStr) && dev.narayan.rose.isSymbolicLink(file)
         var allChildrenDeleted = true
-        if (file.isDirectory) {
+        if (!isSymlink && file.isDirectory) {
             file.listFiles()?.forEach {
                 val childSuccess = deleteRecursive(context, it.toPath(), job, onProgress)
                 if (!childSuccess) allChildrenDeleted = false
@@ -1870,6 +1984,7 @@ object FileOperationRunner {
     }
 
     private fun extractRecursive(sourceZip: Path, targetDir: Path, job: FileJob, onProgress: (FileJob) -> Unit): Boolean {
+        val createdEntries = mutableListOf<Path>()
         try {
             val file = sourceZip.toFile()
             if (!Files.exists(targetDir)) Files.createDirectories(targetDir)
@@ -1888,12 +2003,20 @@ object FileOperationRunner {
                 entries
             }
 
+            val declaredBytes = filteredEntries.filter { !it.isDirectory }.sumOf { it.size.coerceAtLeast(0L) }
+            val availBytes = dev.narayan.rose.getAvailableStorageBytes(targetDir.toString())
+            if (availBytes != null && declaredBytes > availBytes) {
+                throw java.io.IOException("Not enough free storage space to extract archive")
+            }
+
             job.totalItems = filteredEntries.size
-            job.totalBytes = filteredEntries.filter { !it.isDirectory }.sumOf { it.size }
+            job.totalBytes = declaredBytes
             job.processedItems = 0
             job.processedBytes = 0L
 
             val targetSet = if (entriesToExtract != null) filteredEntries.map { it.name }.toSet() else null
+            val archiveSize = file.length().coerceAtLeast(1L)
+            var actualWrittenBytes = 0L
 
             dev.narayan.rose.ArchiveManager.extractAll(file, passphrase) { name, isDirectory, copyTask ->
                 if (JobManager.isCancelled(job.id)) return@extractAll
@@ -1903,17 +2026,37 @@ object FileOperationRunner {
                 if (!entryFile.startsWith(targetDir)) return@extractAll
 
                 if (isDirectory) {
-                    Files.createDirectories(entryFile)
+                    if (!Files.exists(entryFile)) {
+                        Files.createDirectories(entryFile)
+                        createdEntries.add(entryFile)
+                    }
                 } else {
                     if (entryFile.parent != null) Files.createDirectories(entryFile.parent)
+                    val existedBefore = Files.exists(entryFile)
+                    if (!existedBefore) createdEntries.add(entryFile)
                     Files.newOutputStream(entryFile).use { output ->
                         var lastProgressUpdate = 0L
                         val progressOutput = object : java.io.OutputStream() {
+                            private fun checkExtractionBounds(delta: Int) {
+                                actualWrittenBytes += delta
+                                if (availBytes != null && actualWrittenBytes > availBytes) {
+                                    throw java.io.IOException("Not enough free storage space while extracting archive")
+                                }
+                                if (actualWrittenBytes > 100L * 1024L * 1024L && (actualWrittenBytes / archiveSize) > 500L) {
+                                    throw SecurityException("Archive decompression ratio exceeded safe limit")
+                                }
+                                if (declaredBytes > 0L && actualWrittenBytes > maxOf(declaredBytes * 4L, 100L * 1024L * 1024L)) {
+                                    throw SecurityException("Archive extracted size far exceeds declared size")
+                                }
+                            }
+
                             override fun write(b: Int) {
+                                checkExtractionBounds(1)
                                 output.write(b)
                                 job.processedBytes += 1
                             }
                             override fun write(b: ByteArray, off: Int, len: Int) {
+                                checkExtractionBounds(len)
                                 output.write(b, off, len)
                                 job.processedBytes += len
                                 val now = System.currentTimeMillis()
@@ -1934,6 +2077,18 @@ object FileOperationRunner {
             return true
         } catch (e: Exception) {
             e.printStackTrace()
+            createdEntries.asReversed().forEach { path ->
+                runCatching {
+                    if (Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS) ||
+                        dev.narayan.rose.isSymbolicLink(path)
+                    ) {
+                        Files.deleteIfExists(path)
+                    } else if (Files.isDirectory(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                        // Only remove empty dirs created by this run
+                        Files.deleteIfExists(path)
+                    }
+                }
+            }
             if (JobManager.isCancelled(job.id)) return false
             throw e
         }
@@ -2084,7 +2239,20 @@ object FileOperationRunner {
 
         try {
             val stats = calculateBatchStats(context, sources.map { it.path })
-            job.totalBytes = stats?.first ?: 0L
+            val requiredBytes = stats?.first ?: 0L
+            if (requiredBytes > 0L) {
+                val outputAvail = dev.narayan.rose.getAvailableStorageBytes(actualOutputFile.absolutePath)
+                if (outputAvail != null && requiredBytes > outputAvail) {
+                    throw java.io.IOException(context.getString(dev.narayan.rose.R.string.dialog_reason_storage_full))
+                }
+                if (tempArchiveFile != null) {
+                    val targetAvail = dev.narayan.rose.getAvailableStorageBytes(targetPath)
+                    if (targetAvail != null && requiredBytes > targetAvail) {
+                        throw java.io.IOException(context.getString(dev.narayan.rose.R.string.dialog_reason_storage_full))
+                    }
+                }
+            }
+            job.totalBytes = requiredBytes
             job.processedBytes = 0L
             job.isIndeterminate = stats == null
 
